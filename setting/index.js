@@ -1,3 +1,5 @@
+import { looksLikeScan as sharedLooksLikeScan, sensorLabel } from '../shared/sensor-config'
+
 AppSettingsPage({
   storedText(val) {
     if (val == null || val === '') return ''
@@ -13,11 +15,16 @@ AppSettingsPage({
   },
 
   looksLikeScan(val) {
+    return sharedLooksLikeScan(val)
+  },
+
+  sensorTitle(val) {
     try {
-      const data = typeof val === 'string' ? JSON.parse(val) : val
-      return !!(data && data.uid && data.patchInfo && data.bleAddress)
+      const data = typeof val === 'string' ? JSON.parse(this.storedText(val)) : val
+      const label = sensorLabel(data)
+      return label === 'Libre 2+' ? 'Libre 2+ sensor' : label
     } catch (e) {
-      return false
+      return 'Libre 2+ sensor'
     }
   },
 
@@ -52,6 +59,15 @@ AppSettingsPage({
   summarize(val) {
     try {
       const data = typeof val === 'string' ? JSON.parse(val) : val
+      const type = Number(data && data.sensorType)
+      if (type === 769 || type === 770) {
+        const code = String((data && data.code) || '')
+        return {
+          serial: String((data && data.serial) || 'No serial'),
+          patch: code,
+          detail: 'Pairing code ' + (code || '?') + '. The watch pairs over Bluetooth; serial is optional.'
+        }
+      }
       const code = this.unlockCodeOf(val)
       const count = this.fieldOf(val, 'nextUnlockCount')
       return {
@@ -272,7 +288,7 @@ AppSettingsPage({
     const summary = validScan ? this.summarize(stored) : null
     const jsonOpen = String(storage.getItem('ui.jsonPreviewOpen') || '') === '1'
     const jsonPreview = stored && jsonOpen ? this.prettyJson(stored) : ''
-    const sensorChildren = [Text({ style: this.titleStyle() }, ['Libre 2+ sensor'])]
+    const sensorChildren = [Text({ style: this.titleStyle() }, [this.sensorTitle(stored)])]
 
     if (summary) {
       sensorChildren.push(
@@ -289,7 +305,7 @@ AppSettingsPage({
           },
           [summary.serial]
         ),
-        Text({ style: this.labelStyle() }, ['Patch info']),
+        Text({ style: this.labelStyle() }, [this.sensorTitle(stored).indexOf('Dexcom') === 0 ? 'Pairing code' : 'Patch info']),
         Text(
           {
             style: {

@@ -1,6 +1,13 @@
 import { LocalStorage } from '@zos/storage'
 import { writeFileSync, readFileSync } from '@zos/fs'
-import { DEFAULT_SENSOR, parseScanJson, asScanText } from './sensor-config'
+import {
+  DEFAULT_SENSOR,
+  parseScanJson,
+  asScanText,
+  isDexcomSensor,
+  sensorLabel,
+  sensorIdentity
+} from './sensor-config'
 import { fitCalPoints, applyCalFit, freshCalPoints } from './cal-fit'
 import {
   appendRawPoints,
@@ -30,6 +37,7 @@ export { HYPO_MMOL, HYPER_MMOL, getAlarms, setAlarms, getChartWindow, setChartWi
 const store = new LocalStorage()
 const COUNT_FILE = 'libreUnlockCount.txt'
 const SCAN_FILE = 'libreScan.json'
+const DEXCOM_FILE = 'dexcomState.json'
 const LIVE_FILE = 'libreLive.json'
 const SVC_FILE = 'libreSvc.json'
 const HISTORY_FILE = 'libreHistory.json'
@@ -176,7 +184,18 @@ function withAppliedAt(sensor) {
 }
 
 function sameSensor(prev, incoming) {
-  return !!(prev && prev.uidHex && incoming && incoming.uidHex === prev.uidHex)
+  if (!prev || !incoming) return false
+  const prevDex = isDexcomSensor(prev)
+  const nextDex = isDexcomSensor(incoming)
+  if (prevDex || nextDex) {
+    if (prevDex !== nextDex) return false
+    return (
+      String(prev.code || '') === String(incoming.code || '') &&
+      String(prev.serial || '') === String(incoming.serial || '') &&
+      Number(prev.sensorType) === Number(incoming.sensorType)
+    )
+  }
+  return !!(prev.uidHex && incoming.uidHex === prev.uidHex)
 }
 
 /**
@@ -248,7 +267,7 @@ function writeUserCal(data) {
 
 export function getCalPoints() {
   const data = readUserCal()
-  const uid = getSensor().uidHex || ''
+  const uid = sensorIdentity(getSensor())
   if (!uid || data.uid !== uid) return []
   const src = data.points || []
   const fresh = freshCalPoints(src)
@@ -260,7 +279,7 @@ export function addCalPoint(sensorMmol, refMmol) {
   const s = Number(sensorMmol)
   const r = Number(refMmol)
   if (!Number.isFinite(s) || s <= 0 || !Number.isFinite(r) || r <= 0) return getCalFit()
-  const uid = getSensor().uidHex || ''
+  const uid = sensorIdentity(getSensor())
   const data = readUserCal()
   const points = freshCalPoints(data.uid === uid ? data.points || [] : [])
   points.push({ s: s, r: r, at: Date.now() })
@@ -271,7 +290,7 @@ export function addCalPoint(sensorMmol, refMmol) {
 }
 
 export function clearCalPoints() {
-  writeUserCal({ uid: getSensor().uidHex || '', points: [] })
+  writeUserCal({ uid: sensorIdentity(getSensor()), points: [] })
   refitHistory()
   return getCalFit()
 }
@@ -297,8 +316,24 @@ export function importUserCalJson(json) {
   return incoming.points.length
 }
 
-function applyParsedScan(incoming, raw) {
+function applyDexcomScan(incoming, raw) {
   const prev = getSensor()
+  const same = sameSensor(prev, incoming)
+  saveSensor({ ...incoming, calibration: null })
+  store.setItem(SCAN_KEY, raw)
+  writeFileScan(raw)
+  if (!same) {
+    clearDexcomState()
+    // A Libre phase is a 60 s slot, a Dexcom one a 5 min slot.
+    saveAdvertPhase(-1)
+  }
+  return getSensor()
+}
+
+function applyParsedScan(incoming, raw) {
+  if (isDexcomSensor(incoming)) return applyDexcomScan(incoming, raw)
+  const prev = getSensor()
+  if (isDexcomSensor(prev)) saveAdvertPhase(-1)
   const calibration = keepCalibration(prev, incoming)
   const freshEnable =
     !!incoming.streamingEnabled ||
@@ -337,7 +372,9 @@ export function applyCompanionScanJson(text) {
   const raw = asScanText(text)
   if (!raw) return getSensor()
   const incoming = withAppliedAt(parseScanJson(raw))
+  if (isDexcomSensor(incoming)) return applyDexcomScan(incoming, raw)
   const prev = getSensor()
+  if (isDexcomSensor(prev)) saveAdvertPhase(-1)
   const sameCode = sameSensor(prev, incoming) && incoming.unlockCode === prev.unlockCode
   const freshEnable = !!incoming.streamingEnabled || !sameCode
   // Phone JSON is the source of truth. Do not keep an older code/patch
@@ -382,6 +419,15 @@ function appliedAge(ts) {
 export function scanReceipt(sensor) {
   const s = sensor || getSensor()
   const age = appliedAge(s.appliedAt)
+  if (isDexcomSensor(s)) {
+    return (
+      sensorLabel(s) +
+      '\ncode ' +
+      s.code +
+      (s.serial ? '\n' + s.serial : '') +
+      (age ? '\ngot ' + age : '')
+    )
+  }
   return (
     s.serial +
     '\ncode ' +
@@ -994,19 +1040,55 @@ export function saveUiAliveAt() {
   writeLiveFile()
 }
 
+const ADVERT_PHASE_MAX = 5 * 60 * 1000
+
 export function saveAdvertPhase(ms) {
   const n = Number(ms)
   ensureLiveState().advertPhase =
-    Number.isFinite(n) && n >= 0 && n < 60000 ? Math.round(n) : -1
+    Number.isFinite(n) && n >= 0 && n < ADVERT_PHASE_MAX ? Math.round(n) : -1
   writeLiveFile()
 }
 
 export function loadAdvertPhase() {
   const file = readLiveFile()
   const fromFile = Number(file && file.advertPhase)
-  if (Number.isFinite(fromFile) && fromFile >= 0 && fromFile < 60000) return Math.round(fromFile)
+  if (Number.isFinite(fromFile) && fromFile >= 0 && fromFile < ADVERT_PHASE_MAX) return Math.round(fromFile)
   const cached = Number(ensureLiveState().advertPhase)
-  return Number.isFinite(cached) && cached >= 0 && cached < 60000 ? Math.round(cached) : -1
+  return Number.isFinite(cached) && cached >= 0 && cached < ADVERT_PHASE_MAX ? Math.round(cached) : -1
+}
+
+function emptyDexcomState() {
+  return {
+    code: '',
+    serial: '',
+    keyHex: '',
+    mac: '',
+    activationMs: 0,
+    lastSequence: 0,
+    lastTxTime: 0,
+    rejectedCode: ''
+  }
+}
+
+export function getDexcomState() {
+  const raw = readTextFile(DEXCOM_FILE)
+  if (!raw) return emptyDexcomState()
+  try {
+    const o = JSON.parse(raw)
+    return { ...emptyDexcomState(), ...o }
+  } catch (e) {
+    return emptyDexcomState()
+  }
+}
+
+export function saveDexcomState(next) {
+  const cur = { ...emptyDexcomState(), ...(next || {}) }
+  writeTextFile(DEXCOM_FILE, JSON.stringify(cur))
+  return cur
+}
+
+export function clearDexcomState() {
+  writeTextFile(DEXCOM_FILE, JSON.stringify(emptyDexcomState()))
 }
 
 export function saveSvcAliveAt() {

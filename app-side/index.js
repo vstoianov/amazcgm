@@ -1,6 +1,6 @@
 import { BaseSideService } from '@zeppos/zml/base-side'
 import { settingsLib } from '@zeppos/zml/base-side'
-import { asScanText, scanFingerprintFromText } from '../shared/sensor-config'
+import { asScanText, looksLikeScan, scanFingerprintFromText } from '../shared/sensor-config'
 
 const STORE_CHUNK = 800
 /** Settings keys left over from the removed Wi-Fi fetch. */
@@ -38,15 +38,6 @@ function getScanJson() {
   const latest = asScanText(settingsLib.getItem('scanJsonLatest'))
   if (latest && looksLikeScan(latest)) return latest
   return asScanText(settingsLib.getItem('scanJson'))
-}
-
-function looksLikeScan(text) {
-  try {
-    const data = JSON.parse(text)
-    return !!(data && data.uid && data.patchInfo && data.bleAddress)
-  } catch (e) {
-    return false
-  }
 }
 
 function unlockCodeOf(text) {

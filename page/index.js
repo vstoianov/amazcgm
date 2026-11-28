@@ -99,7 +99,10 @@ import {
   NOTICE_TEXT,
   NOTICE_OK_BTN
 } from './settings.s.layout.js'
+import { push } from '@zos/router'
 import { createSensorClient, getHeldClient, holdClient, clearHeldClient } from '../shared/sensor-client'
+import { createDexcomClient } from '../shared/dexcom-client'
+import { isDexcomSensor, sensorLabel, staleAfterMs, readingIntervalMs } from '../shared/sensor-config'
 import {
   applyCompanionScanJson,
   applyScanJsonIfNew,
@@ -224,8 +227,22 @@ const SVC_DEAD_RESTART_MS = 10 * 60 * 1000
 const SVC_RESTART_EVERY_MS = 15 * 60 * 1000
 const SELF_RELAUNCH_DELAY_S = 180
 const BLE_STUCK_NAG_MS = 10 * 60 * 1000
-const READING_STALE_MS = 3 * 60 * 1000
-const STALL_REBUILD_MS = 4 * 60 * 1000
+/** Short sensor line for toasts: the Libre patch, or the Dexcom type and code. */
+function sensorTag(sensor) {
+  if (isDexcomSensor(sensor)) return sensorLabel(sensor) + ' · code ' + sensor.code
+  return 'patch ' + sensor.patchInfoHex
+}
+
+const DEXCOM_INFO_LABELS = ['Serial', 'Pairing code', 'Sensor']
+
+function readingStaleMs() {
+  return staleAfterMs(getSensor())
+}
+
+function stallRebuildMs() {
+  const sensor = getSensor()
+  return staleAfterMs(sensor) + Math.min(readingIntervalMs(sensor), 60 * 1000)
+}
 
 function keepPageAwake() {
   try {
@@ -276,6 +293,13 @@ function findDeltaRef(current, at) {
   if (!ref) return null
   if (now - ref.at > DELTA_MAX_MS) return null
   return ref
+}
+
+function trendFor(mmol, at, rate) {
+  const hist = trendFromHistory(mmol, at)
+  if (rate == null || !Number.isFinite(Number(rate))) return hist
+  const arrow = slopeArrow(Number(rate) / MGDL_PER_MMOL, 0, 1)
+  return { arrow: arrow || hist.arrow, delta: hist.delta }
 }
 
 function slopeArrow(cur, prev, minutes) {
@@ -351,7 +375,9 @@ function replaceTrendImg(oldW, src) {
   })
 }
 
-const STALE_GRAY_MS = 3 * 60 * 1000
+function staleGrayMs() {
+  return staleAfterMs(getSensor())
+}
 // The chart screen falls back to the watch face after this long untouched.
 const FACE_IDLE_MS = 30000
 
@@ -744,7 +770,7 @@ Page(
       const zoneColor = err ? COLORS.bad : glucoseColor(mmol)
       const color = stale ? COLORS.muted : zoneColor
       const text = err ? 'err' : fmtMmol(mmol)
-      const trend = err || !mmol ? { arrow: '', delta: '' } : trendFromHistory(mmol, this.lastAt)
+      const trend = err || !mmol ? { arrow: '', delta: '' } : trendFor(mmol, this.lastAt, this.lastRate)
       const arrowSrc = trend.arrow ? trendSrc(trend.arrow, trendColorKey(zoneColor)) : ''
       return { mmol, err, stale, ageMin, zoneColor, color, text, trend, arrowSrc }
     },
@@ -1172,12 +1198,14 @@ Page(
           ? applyCompanionScanJson(text)
           : applyScanJsonIfNew(text)
         this.setStatus(
-          'Applied code ' +
-            sensor.unlockCode +
-            ' · count ' +
-            getUnlockCount() +
-            '\n' +
-            sensor.patchInfoHex
+          isDexcomSensor(sensor)
+            ? 'Applied ' + sensorTag(sensor)
+            : 'Applied code ' +
+                sensor.unlockCode +
+                ' · count ' +
+                getUnlockCount() +
+                '\n' +
+                sensor.patchInfoHex
         )
       } catch (e) {
         this.setStatus((e && e.message) || 'Invalid scan JSON')
@@ -1440,6 +1468,11 @@ Page(
       else if (id === 'cal') this.openCalibrate()
       else if (id === 'info') this.openInfo()
       else if (id === 'log') this.sendLog()
+      else if (id === 'dexcom-spike') {
+        try {
+          push({ url: 'page/dexcom-spike' })
+        } catch (e) {}
+      }
       else if (id === 'nearby') this.openNearby()
       else if (id === 'back') this.closeSettings()
     },
@@ -1888,10 +1921,13 @@ Page(
         (hDiag.segments || 0) +
         ' segs' +
         (hDiag.legacyPresent ? ' · legacy' : '')
+      const dex = isDexcomSensor(sensor)
       const values = [
         String(sensor.serial || 'Not set'),
-        String(sensor.unlockCode != null ? sensor.unlockCode : '') + ' · #' + getUnlockCount(),
-        String(sensor.patchInfoHex || '—'),
+        dex
+          ? String(sensor.code || '—')
+          : String(sensor.unlockCode != null ? sensor.unlockCode : '') + ' · #' + getUnlockCount(),
+        dex ? sensorLabel(sensor) : String(sensor.patchInfoHex || '—'),
         (cal ? cal.i2 + '/' + cal.i3 + '/' + cal.i4 + '/' + cal.i6 : 'none') +
           ' · n=' +
           fit.n,
@@ -1899,7 +1935,8 @@ Page(
       ]
       for (let i = 0; i < INFO_ROWS.length; i++) {
         const row = INFO_ROWS[i]
-        add(createWidget(widget.TEXT, row.label))
+        const label = dex && DEXCOM_INFO_LABELS[i] ? { ...row.label, text: DEXCOM_INFO_LABELS[i] } : row.label
+        add(createWidget(widget.TEXT, label))
         add(
           createWidget(widget.TEXT, {
             ...row.value,
@@ -2186,10 +2223,7 @@ Page(
             showToast({
               text: changed
                 ? 'Calibration updated'
-                : 'Up to date · ' +
-                  (watch.serial || 'sensor') +
-                  ' · patch ' +
-                  watch.patchInfoHex
+                : 'Up to date · ' + (watch.serial || 'sensor') + ' · ' + sensorTag(watch)
             })
           }
           return
@@ -2199,8 +2233,8 @@ Page(
           text:
             'Got ' +
             (sensor.serial || 'sensor') +
-            ' · patch ' +
-            sensor.patchInfoHex +
+            ' · ' +
+            sensorTag(sensor) +
             (source ? ' · ' + source : '') +
             (getUserStopped() ? ' · tap Connect' : '')
         })
@@ -2867,7 +2901,7 @@ Page(
       const client = this.pageClient
       const packetAt = client && client.lastPacketAt ? client.lastPacketAt() : 0
       const quiet = packetAt ? now - packetAt : Infinity
-      if (readingAge > READING_STALE_MS && quiet > BLE_STUCK_NAG_MS) {
+      if (readingAge > readingStaleMs() && quiet > BLE_STUCK_NAG_MS) {
         this.noteBleStuck()
       }
     },
@@ -2884,7 +2918,7 @@ Page(
         !(client.isBusy && client.isBusy()) &&
         // Last resort: the client's own 75s quiet check (minute watchdog)
         // gets the first try with the light rebootBle(true) path.
-        Date.now() - packetAt > STALL_REBUILD_MS &&
+        Date.now() - packetAt > stallRebuildMs() &&
         Date.now() - (this.lastClientStatusAt || 0) > 90000 &&
         Date.now() - (this.lastStallRebuildAt || 0) >= 5 * 60 * 1000
       ) {
@@ -2939,7 +2973,16 @@ Page(
       }
       const force = getNeedsForceResume()
       setNeedsForceResume(false)
-      const held = getHeldClient()
+      let held = getHeldClient()
+      const wantKind = isDexcomSensor(getSensor()) ? 'dexcom' : 'libre'
+      if (held && (held.kind || 'libre') !== wantKind) {
+        try {
+          if (held.stop) held.stop()
+          else if (held.park) held.park()
+        } catch (e) {}
+        clearHeldClient()
+        held = null
+      }
       if (held) {
         try {
           const linked = held.isLinked && held.isLinked()
@@ -2992,7 +3035,7 @@ Page(
         clearHeldClient()
       }
       this.setStatus(force || held ? 'Reconnecting…' : 'Connecting…')
-      this.pageClient = createSensorClient(hooks)
+      this.pageClient = isDexcomSensor(getSensor()) ? createDexcomClient(hooks) : createSensorClient(hooks)
       holdClient(this.pageClient)
       this.pageClient.connect()
     },
@@ -3539,7 +3582,7 @@ Page(
     },
 
     isStale() {
-      return !!(this.lastAt && Date.now() - this.lastAt > STALE_GRAY_MS)
+      return !!(this.lastAt && Date.now() - this.lastAt > staleGrayMs())
     },
 
     paintReading(sample) {
@@ -3553,6 +3596,8 @@ Page(
       if (sample.wearMinutes != null && sample.wearMinutes !== '') {
         this.lastWearMinutes = sample.wearMinutes
       }
+      this.lastRate =
+        sample.rate != null && Number.isFinite(Number(sample.rate)) ? Number(sample.rate) : null
       if (this.uiPaused) {
         this.chartDirty = true
         return
@@ -3579,7 +3624,7 @@ Page(
       const glucoseText = sample.hasError ? 'err' : fmtMmol(mmol)
       const trend = sample.hasError
         ? { arrow: '', delta: '' }
-        : trendFromHistory(mmol, sample.at || this.lastAt)
+        : trendFor(mmol, sample.at || this.lastAt, this.lastRate)
       const trendSrcPath = trend.arrow ? trendSrc(trend.arrow, trendColorKey(zoneColor)) : ''
       let deltaText = trend.delta
       let deltaColor = COLORS.muted
@@ -3682,7 +3727,7 @@ Page(
       }
       if (sample.at) this.lastAt = sample.at
       if (persist) {
-        const at = Date.now()
+        const at = sample.at || Date.now()
         this.lastAt = at
         if (sample.hasError) {
           this.setStatus('Sensor sent an error frame')
@@ -3721,6 +3766,7 @@ Page(
         rawMmol: rawMmol || sample.rawMmol || this.lastRawMmol || mmol,
         hasError: sample.hasError,
         at: this.lastAt || sample.at,
+        rate: sample.rate,
         wearMinutes:
           sample.wearMinutes != null ? sample.wearMinutes : this.lastWearMinutes
       })

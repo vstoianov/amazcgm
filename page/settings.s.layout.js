@@ -123,6 +123,7 @@ export function buildMenuItems(meta) {
     { id: 'cal', label: 'Calibrate', sub: m.calSub || 'Blood glucose ref' },
     { id: 'info', label: 'Info', sub: m.infoSub || 'Sensor & status' },
     { id: 'log', label: 'Send log', sub: 'Diagnostics' },
+    { id: 'dexcom-spike', label: 'Dexcom check', sub: 'J-PAKE probe, P-256 timing' },
     { id: 'nearby', label: 'Nearby devices', sub: m.nearbySub || 'Seen by the last sync' },
     { id: 'back', label: 'Back', sub: 'Return to chart' }
   ])

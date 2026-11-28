@@ -2,6 +2,14 @@
 
 All notable changes to AmazCGM are listed here. The newest version is at the top.
 
+## 1.9.0
+- Dexcom ONE+ on the watch, next to Libre 2+ (EU). Sync the 4-digit pairing code from AmazCGM for Android. The watch pairs once, then reads about every 5 minutes. A reading is stale after about 11 minutes. The sensor's own trend is used for the arrow when it sends one.
+- A wrong pairing code shows **Pairing code rejected** after 3 tries, and the watch stops trying until a new code is synced. When the sensor is out of range, the watch scans less often instead of almost all the time.
+- When the sensor has no glucose, the status says why: warming up, session ended or sensor failed.
+- Missed readings are filled in from the sensor's backfill when the watch reconnects.
+- Menu item **Dexcom check** scans for a ONE+, asks it for the first pairing packet, tries Bluetooth pairing and times one elliptic-curve multiplication. The result is in the log from **Send log**.
+- A Libre scan with or without `sensorType` is stored the same way as before.
+
 ## 1.8.6
 - New main screen in a minimal watch-face style: date, large time, glucose with its trend arrow, change and age, and the battery level. Glucose is white while in range and coloured only when it is high, low or old.
 - Tap the glucose to open the chart screen. To go back to the watch face, tap the glucose again, swipe right, or leave the chart screen untouched for 30 seconds. The app also opens on the watch face every time the screen turns back on.

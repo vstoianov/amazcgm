@@ -5,12 +5,12 @@
 
 **CGM glucose readings directly on your Amazfit watch, over Bluetooth, with no phone in the loop.**
 
-**Current supported sensors**: Libre 2+(EU)
+**Current supported sensors**: Libre 2+ (EU), Dexcom ONE+
 
-For Libre 2+(EU) the watch connects to the sensor itself, unlocks the Bluetooth stream and shows a new reading every minute. Your phone can be off, at home or out of battery. You need a phone only once per sensor, to scan it with NFC.
+For Libre 2+ (EU) the watch connects to the sensor itself, unlocks the Bluetooth stream and shows a new reading every minute. For Dexcom ONE+ the watch pairs once with the 4-digit code, then connects about every 5 minutes, reads one value and disconnects. Your phone can be off, at home or out of battery. You need a phone only once per sensor: NFC for Libre, or typing the pairing code for ONE+.
 
 > [!WARNING]
-> **AmazCGM is not a medical device.** It is an independent hobby project. It is not made, approved or supported by Abbott, Zepp Health or Amazfit.
+> **AmazCGM is not a medical device.** It is an independent hobby project. It is not made, approved or supported by Abbott, Dexcom, Zepp Health or Amazfit.
 > Readings can be late, wrong or missing, and alarms can fail. **Do not make treatment decisions from this watch.** Confirm with your official reader, the official app or a finger-stick.
 > You use it entirely at your own risk.
 
@@ -67,22 +67,26 @@ For Libre 2+(EU) the watch connects to the sensor itself, unlocks the Bluetooth 
 
 One release file covers all of these watches. The Zepp app installs the right version for your watch.
 
-You also need a **FreeStyle Libre 2 Plus sensor, EU version**, and an **Android phone with NFC** once per sensor for setup.
+You also need either a **FreeStyle Libre 2 Plus sensor, EU version**, and an **Android phone with NFC** once per sensor, or a **Dexcom ONE+** and the 4-digit pairing code printed on its applicator.
 
-Other Libre models (Libre 2 US, Libre 3) are not supported. If you run AmazCGM on one of the experimental watches, please report whether the sensor connects. Open an issue either way.
+Other Libre models (Libre 2 US, Libre 3) and Dexcom G7 are not supported yet. The watch turns down a G7 payload for now: G7 uses the same exchange as ONE+, but it has not been tried on a live sensor. If you run AmazCGM on one of the experimental watches, please report whether the sensor connects. Open an issue either way.
 
 ## How it works
 
 1. **Once per sensor:** scan the sensor with the [AmazCGM for Android](https://github.com/vstoianov/amazcgm-android) Android app. It reads the sensor over NFC and shows its serial number and patch info.
 2. In AmazCGM for Android tap **Share JSON** and send it to the phone with the Zepp app. In Zepp open **Profile → your watch → App settings → AmazCGM** and tap **Paste JSON**.
 3. Open AmazCGM on the watch and tap **Sync from phone** in its menu. The watch shows the serial and patch it got.
-4. **From then on, the watch works alone.** It finds the sensor's Bluetooth advert, logs in, sends the unlock command and decrypts each glucose packet on the watch.
+4. **From then on, the watch works alone.** For Libre it finds the sensor's Bluetooth advert, logs in, sends the unlock command and decrypts each glucose packet on the watch. For Dexcom ONE+ it pairs on the first connection (this can take a little while) and after that reads one value every 5 minutes.
+
+**Dexcom ONE+.** Pick Dexcom ONE+ in AmazCGM for Android, type the 4-digit pairing code and, if you have it, the serial. Share the JSON the same way as a Libre scan. The watch advertises nothing of its own: it waits for the sensor, which broadcasts about every 5 minutes under a name starting with `DX02`. A reading older than about 11 minutes (two missed broadcasts) is shown as stale. The menu item **Dexcom check** is a diagnostic: it scans, writes the first auth byte, tries Bluetooth pairing and times the elliptic-curve maths. Copy the log with **Send log** if pairing fails.
+
+ONE+ often allows only one Bluetooth client at a time. AmazCGM connects for a few seconds every 5 minutes and then disconnects. Whether that displaces the official Dexcom app or a receiver has to be checked with a live sensor; the protocol notes in [docs/dexcom-protocol.md](docs/dexcom-protocol.md) record what is known so far. Do not rely on both apps receiving every reading until you have seen how your sensor behaves.
 
 **Direct Bluetooth.** After a scan, AmazCGM for Android is also visible to the watch over Bluetooth for 10 minutes, and **Sync from phone** tries that first, without the Zepp app. While visible, AmazCGM for Android names the phone `AMZCGM` in Bluetooth, the same way the sensor advertises `ABBOTT<serial>`; the phone's normal name comes back afterwards. During the attempt the watch pauses its sensor link for a few seconds. If it reports "Not found", **Nearby devices** in the AmazCGM menu lists what the scan saw, and the sync falls back to the scan pasted in Zepp.
 
 Zepp OS gives watch apps no network access, so there is no Wi‑Fi transfer.
 
-The Libre 2 unlock and decryption maths is ported from [DiaBLE](https://github.com/gui-dos/DiaBLE) and [LibreTools](https://github.com/ivalkou/LibreTools). See [NOTICE](NOTICE) for credits.
+The Libre 2 unlock and decryption maths is ported from [DiaBLE](https://github.com/gui-dos/DiaBLE) and [LibreTools](https://github.com/ivalkou/LibreTools). The Dexcom pairing follows [xDrip+](https://github.com/NightscoutFoundation/xDrip) and [DiaBLE](https://github.com/gui-dos/DiaBLE). See [NOTICE](NOTICE) for credits.
 
 ## Install
 
@@ -107,7 +111,7 @@ You need Node.js 18 or newer and the [Zeus CLI](https://docs.zepp.com/docs/guide
 npm install
 npx zeus build      # creates dist/*.zab
 npx zeus preview    # builds and shows a QR code to install through the Zepp app (developer mode)
-npm test            # unlock and calibration unit tests
+npm test            # unlock, calibration, Dexcom crypto and sensor-type tests
 ```
 
 Maintainers: see [RELEASING.md](RELEASING.md) for how to publish a release.
@@ -119,7 +123,8 @@ Maintainers: see [RELEASING.md](RELEASING.md) for how to publish a release.
 - Bluetooth on the Bip Max sometimes gets stuck after many hours. AmazCGM detects this, rebuilds the connection and, if that fails, tells you to restart the watch.
 - When the sensor ends (after 15 days) or is replaced, scan the new one with AmazCGM for Android, paste the new JSON in Zepp and tap **Sync from phone** on the watch.
 - The red **Disconnect** item at the top of the menu stops the sensor link and the background service; the watch then stays disconnected, also after a restart, and the item turns into a green **Connect** until you tap it. To switch to a new sensor while disconnected, tap **Sync from phone**, then **Connect**.
-- Readings stop while the watch is out of Bluetooth range of the sensor, which is usually a few metres.
+- Readings stop while the watch is out of Bluetooth range of the sensor, which is usually a few metres. A ONE+ that was out of range is asked for the missed values the next time it connects.
+- Dexcom ONE+ has not had a full day on a watch yet. Pairing, the 5-minute cycle and alarms need a live sensor before they can be called proven. **Dexcom check** in the menu is there for that first session.
 
 ## Reporting a problem
 
@@ -148,6 +153,6 @@ If you want official background BLE Master support so AmazCGM can run silently i
 
 AmazCGM is licensed under the [GNU General Public License v3.0 or later](LICENSE). You may use, study, change and share it. If you distribute a changed version, it must also be released under the GPL with its source code.
 
-Bundled third-party code keeps its own MIT license. See [NOTICE](NOTICE).
+Bundled third-party code keeps its own license (MIT for the Libre maths and the BLE helper, GPL-3.0-or-later for the Dexcom pairing). See [NOTICE](NOTICE).
 
-FreeStyle Libre is a trademark of Abbott. Amazfit and Zepp are trademarks of Zepp Health. They are used here only to describe compatibility.
+FreeStyle Libre is a trademark of Abbott. Dexcom and ONE+ are trademarks of Dexcom, Inc. Amazfit and Zepp are trademarks of Zepp Health. They are used here only to describe compatibility.

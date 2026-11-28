@@ -1,8 +1,71 @@
 /**
+ * sensorType values shared with AmazCGM for Android. A missing field is Libre
+ * 2+ EU, which is what phone builds before 1.10 always sent.
+ */
+export const SENSOR_TYPE = {
+  LIBRE2_EU: 257,
+  DEXCOM_ONE_PLUS: 769,
+  DEXCOM_G7: 770
+}
+
+export function sensorTypeOf(data) {
+  if (!data || data.sensorType == null || data.sensorType === '') return SENSOR_TYPE.LIBRE2_EU
+  const n = Number(String(data.sensorType).trim())
+  return Number.isFinite(n) ? n : SENSOR_TYPE.LIBRE2_EU
+}
+
+/**
+ * Types this build pairs. G7 shares the ONE+ exchange and the parser knows
+ * it, but it is not offered until it has been tried on a live sensor.
+ */
+export function isSupportedType(type) {
+  return type === SENSOR_TYPE.LIBRE2_EU || type === SENSOR_TYPE.DEXCOM_ONE_PLUS
+}
+
+export function isDexcomType(type) {
+  return type === SENSOR_TYPE.DEXCOM_ONE_PLUS || type === SENSOR_TYPE.DEXCOM_G7
+}
+
+export function isDexcomSensor(sensor) {
+  return isDexcomType(sensorTypeOf(sensor))
+}
+
+/** How often a fresh reading is expected. Libre streams every minute; ONE+/G7 every 5. */
+export function readingIntervalMs(sensor) {
+  return isDexcomSensor(sensor) ? 5 * 60 * 1000 : 60 * 1000
+}
+
+/**
+ * A reading older than this is stale. Libre: 3 minutes. Dexcom: about 11
+ * minutes, two missed 5-minute adverts plus a minute of slack.
+ */
+export function staleAfterMs(sensor) {
+  return isDexcomSensor(sensor) ? 11 * 60 * 1000 : 3 * 60 * 1000
+}
+
+export function sensorLabel(sensor) {
+  const type = sensorTypeOf(sensor)
+  if (type === SENSOR_TYPE.DEXCOM_ONE_PLUS) return 'Dexcom ONE+'
+  if (type === SENSOR_TYPE.DEXCOM_G7) return 'Dexcom G7'
+  if (type === SENSOR_TYPE.LIBRE2_EU) return 'Libre 2+'
+  return 'Sensor'
+}
+
+/** Stable id for calibration points. Libre uses the uid; Dexcom uses type, code and serial. */
+export function sensorIdentity(sensor) {
+  if (!sensor) return ''
+  if (isDexcomSensor(sensor)) {
+    return sensorTypeOf(sensor) + '|' + String(sensor.code || '') + '|' + String(sensor.serial || '')
+  }
+  return String(sensor.uidHex || '')
+}
+
+/**
  * Fallback used only until a scan JSON is saved on the watch. The identity
  * fields are well-formed placeholders that match no real sensor.
  */
 export const DEFAULT_SENSOR = {
+  sensorType: SENSOR_TYPE.LIBRE2_EU,
   serial: '0000000000',
   bleAddress: '00:00:00:00:00:00',
   uidHex: '0000000000000000',
@@ -48,10 +111,33 @@ export function asScanText(value) {
   return String(value).trim()
 }
 
+function parseDexcom(data, sensorType) {
+  const code = String(data.code == null ? '' : data.code).trim()
+  if (!/^[0-9]{4}$/.test(code)) throw new Error('code must be 4 digits')
+  return {
+    sensorType: sensorType,
+    code: code,
+    serial: String(data.serial || ''),
+    bleAddress: '',
+    uidHex: '',
+    patchInfoHex: '',
+    unlockCode: 0,
+    firstUnlockCount: 1,
+    streamingEnabled: false,
+    service: '',
+    writeChar: '',
+    notifyChar: '',
+    calibration: null
+  }
+}
+
 export function parseScanJson(text) {
   const raw = asScanText(text)
   if (!raw) throw new Error('Empty scan JSON')
   const data = JSON.parse(raw)
+  const sensorType = sensorTypeOf(data)
+  if (!isSupportedType(sensorType)) throw new Error('sensor not supported')
+  if (isDexcomType(sensorType)) return parseDexcom(data, sensorType)
   const uidHex = String(data.uid || '').replace(/[^0-9a-fA-F]/g, '').toUpperCase()
   const patchInfoHex = String(data.patchInfo || '').replace(/[^0-9a-fA-F]/g, '').toUpperCase()
   const bleAddress = String(data.bleAddress || '').toLowerCase()
@@ -72,13 +158,22 @@ export function parseScanJson(text) {
     service: String(data.bleService || 'FDE3'),
     writeChar: String(data.bleWriteCharacteristic || 'F001'),
     notifyChar: String(data.bleNotifyCharacteristic || 'F002'),
-    calibration: parseCalibration(data)
+    calibration: parseCalibration(data),
+    sensorType: SENSOR_TYPE.LIBRE2_EU
   }
 }
 
-/** uid + patch + code. Count is omitted so a later Sync does not rewind the unlock count. */
+/**
+ * Libre: uid + patch + code. Count is omitted so a later Sync does not rewind
+ * the unlock count. Dexcom: type + code + serial.
+ */
 export function scanFingerprint(sensor) {
   if (!sensor) return ''
+  if (isDexcomSensor(sensor)) {
+    const code = String(sensor.code || '')
+    if (!/^[0-9]{4}$/.test(code)) return ''
+    return sensorTypeOf(sensor) + '|' + code + '|' + String(sensor.serial || '')
+  }
   const uid = String(sensor.uidHex || sensor.uid || '')
     .replace(/[^0-9a-fA-F]/g, '')
     .toUpperCase()
@@ -98,5 +193,22 @@ export function scanFingerprintFromText(text) {
     return scanFingerprint(parseScanJson(text))
   } catch (e) {
     return ''
+  }
+}
+
+/** Libre identity fields, or a Dexcom pairing-code payload the watch understands. */
+export function looksLikeScan(text) {
+  try {
+    const raw = asScanText(text)
+    if (!raw) return false
+    const data = JSON.parse(raw)
+    if (!data || typeof data !== 'object') return false
+    const type = sensorTypeOf(data)
+    if (!isSupportedType(type)) return false
+    if (isDexcomType(type)) return /^[0-9]{4}$/.test(String(data.code == null ? '' : data.code).trim())
+    if (type !== SENSOR_TYPE.LIBRE2_EU) return false
+    return !!(data.uid && data.patchInfo && data.bleAddress)
+  } catch (e) {
+    return false
   }
 }

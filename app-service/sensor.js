@@ -2,7 +2,8 @@ import { exit } from '@zos/app-service'
 import { notify } from '@zos/notification'
 import { Time } from '@zos/sensor'
 import { set as alarmSet } from '@zos/alarm'
-import { loadLiveState, saveSvcAliveAt, getAlarms } from '../shared/session'
+import { loadLiveState, saveSvcAliveAt, getAlarms, getSensor } from '../shared/session'
+import { isDexcomSensor, readingIntervalMs, staleAfterMs } from '../shared/sensor-config'
 import { trace } from '../shared/trace'
 
 let alarmsMod = null
@@ -59,18 +60,30 @@ function postSignal(content) {
   post('AmazCGM', content, 5)
 }
 
-const STALE_MS = 3 * 60 * 1000
 const RELAUNCH_EVERY_MS = 10 * 60 * 1000
+
+function serviceTiming() {
+  let sensor = null
+  try {
+    sensor = getSensor()
+  } catch (e) {}
+  const dex = isDexcomSensor(sensor)
+  const stale = staleAfterMs(sensor)
+  const interval = readingIntervalMs(sensor)
+  return {
+    stale: stale,
+    relaunch: dex ? interval * 2 : 120000,
+    signal: Math.max(20 * 60 * 1000, stale + interval)
+  }
+}
 // The page writes uiAliveAt once a minute (Time.onPerMinute, also with the
 // screen off). 90s tolerates one late write; the two-tick confirmation below
 // covers a blank read. The old 120s put the relaunch at kill + 4-5 min.
 const CLOSED_RELAUNCH_MS = 90000
-// Two missed 1-minute packets. STALE_MS stays for the notifications.
-const RELAUNCH_STALE_MS = 120000
+// Libre: two missed 1-minute packets. Dexcom uses serviceTiming().relaunch.
 const STALE_NAG_MS = 10 * 60 * 1000
 const TICK_TRACE_MS = 5 * 60 * 1000
 const SVC_GRACE_MS = 30000
-const SIGNAL_LOST_MS = 20 * 60 * 1000
 
 function post(title, content, vibrate) {
   try {
@@ -218,7 +231,8 @@ AppService({
         return
       }
 
-      const age = live.at ? now - live.at : STALE_MS + 1
+      const limits = serviceTiming()
+      const age = live.at ? now - live.at : limits.stale + 1
       const mmol = live.mmol || 0
       const zone = zoneForMmol(mmol)
       const uiFresh = !!(live.uiAliveAt && now - live.uiAliveAt < 20000)
@@ -227,7 +241,7 @@ AppService({
         !uiFresh &&
         zone !== 'ok' &&
         zone !== this.state.alertZone &&
-        age < STALE_MS
+        age < limits.stale
       ) {
         postGlucose(zone, mmol)
       }
@@ -270,18 +284,18 @@ AppService({
         } catch (e) {}
       }
 
-      if (!silent && !grace && live.parsed && live.at && age > SIGNAL_LOST_MS) {
+      if (!silent && !grace && live.parsed && live.at && age > limits.signal) {
         // Covers any cause (stuck BLE, sensor out of range, page frozen).
         try {
           postSignal('No glucose for ' + Math.round(age / 60000) + ' min')
         } catch (e) {}
       }
-      if (live.bleStuckAt && age > STALE_MS) {
+      if (live.bleStuckAt && age > limits.stale) {
         if (!silent && !grace && !this.state.stuckNoted) {
           this.state.stuckNoted = true
           postSignal('No glucose: watch Bluetooth stuck. Reboot the watch')
         }
-      } else if (live.unlockRejectedAt && age > STALE_MS) {
+      } else if (live.unlockRejectedAt && age > limits.stale) {
         this.state.stuckNoted = false
         if (!silent && !grace && !this.state.rejectNoted) {
           this.state.rejectNoted = true
@@ -290,16 +304,16 @@ AppService({
       } else {
         this.state.stuckNoted = false
         this.state.rejectNoted = false
-        if (age > STALE_MS && !silent && !grace && uiDead && now - lastAlive > STALE_NAG_MS) {
+        if (age > limits.stale && !silent && !grace && uiDead && now - lastAlive > STALE_NAG_MS) {
           if (!this.state.staleNoted) {
             this.state.staleNoted = true
             post('AmazCGM', 'Open the app to reconnect the sensor', 0)
           }
-        } else if (age <= STALE_MS || !uiDead) {
+        } else if (age <= limits.stale || !uiDead) {
           this.state.staleNoted = false
         }
       }
-      if (!uiDead || age <= RELAUNCH_STALE_MS) {
+      if (!uiDead || age <= limits.relaunch) {
         this.state.lastRelaunchAt = 0
       } else if (
         !silent &&
