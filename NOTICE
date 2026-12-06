@@ -45,11 +45,18 @@ SOFTWARE.
 
 shared/dexcom/
   Dexcom ONE+ / G7 pairing, frames and the app certificates.
-  The exchange follows:
+  Derived from:
 
   xDrip+ libkeks — https://github.com/NightscoutFoundation/xDrip
   Copyright JamOrHam
   License: GNU General Public License v3.0 or later
+
+  Parts derived from xDrip+:
+    - J-PAKE rounds, Schnorr proofs, password encoding, party ids and key
+      derivation (jpake.js), and the P-256 steps they use (p256.js)
+    - the proof-of-possession signature over the 0x0C challenge (ecdsa.js)
+    - the glucose frame layout, from EGlucoseRxMessage (frames.js)
+    - the known-answer test vectors from KeksCryptoTest (crypto.test.mjs)
 
   The certificate and key bytes (keks_p1, keks_p2, keks_p3) and the frame
   layout are taken from DiaBLE (MIT, Guido Soranzio), listed above.

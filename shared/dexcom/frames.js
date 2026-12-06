@@ -1,6 +1,7 @@
 /**
  * Dexcom ONE+ / G7 auth, glucose and backfill frames.
- * Layout checked against DiaBLE's DexcomG7 notes and xDrip+ EGlucoseRxMessage.
+ * The glucose frame layout is derived from xDrip+ EGlucoseRxMessage
+ * (GPL-3.0-or-later) and DiaBLE's DexcomG7 notes (MIT, Guido Soranzio).
  */
 
 export const MGDL_PER_MMOL = 18.016
@@ -38,11 +39,15 @@ export function hexToBytes(hex) {
   return out
 }
 
-export function authRequest(token8) {
+/**
+ * 0x02 || 8-byte token || slot. The slot picks one of the sensor's
+ * independent pairings: 0x02 phone app, 0x01 receiver, 0x03 smart watch.
+ */
+export function authRequest(token8, slot) {
   const out = new Uint8Array(10)
   out[0] = 0x02
   out.set(token8.subarray(0, 8), 1)
-  out[9] = 0x02
+  out[9] = slot == null ? 0x02 : slot & 0xff
   return out
 }
 

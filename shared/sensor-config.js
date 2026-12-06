@@ -30,6 +30,25 @@ export function isDexcomSensor(sensor) {
   return isDexcomType(sensorTypeOf(sensor))
 }
 
+/**
+ * Dexcom connection mode, from the companion app's `mode` field.
+ *   coexist  the watch pairs on the sensor's smart-watch slot (03), next to
+ *            the Dexcom app, which keeps the phone slot. The default.
+ *   primary  the watch pairs on the phone slot (02) and takes the Dexcom
+ *            app's place.
+ */
+export const DEXCOM_MODE = { COEXIST: 'coexist', PRIMARY: 'primary' }
+
+export function dexcomMode(data) {
+  const text = String((data && data.mode) || '').trim().toLowerCase()
+  return text === DEXCOM_MODE.PRIMARY ? DEXCOM_MODE.PRIMARY : DEXCOM_MODE.COEXIST
+}
+
+/** Last byte of the 02 auth request. */
+export function dexcomSlot(sensor) {
+  return dexcomMode(sensor) === DEXCOM_MODE.PRIMARY ? 0x02 : 0x03
+}
+
 /** How often a fresh reading is expected. Libre streams every minute; ONE+/G7 every 5. */
 export function readingIntervalMs(sensor) {
   return isDexcomSensor(sensor) ? 5 * 60 * 1000 : 60 * 1000
@@ -118,6 +137,7 @@ function parseDexcom(data, sensorType) {
     sensorType: sensorType,
     code: code,
     serial: String(data.serial || ''),
+    mode: dexcomMode(data),
     bleAddress: '',
     uidHex: '',
     patchInfoHex: '',
@@ -165,14 +185,14 @@ export function parseScanJson(text) {
 
 /**
  * Libre: uid + patch + code. Count is omitted so a later Sync does not rewind
- * the unlock count. Dexcom: type + code + serial.
+ * the unlock count. Dexcom: type + code + serial + mode.
  */
 export function scanFingerprint(sensor) {
   if (!sensor) return ''
   if (isDexcomSensor(sensor)) {
     const code = String(sensor.code || '')
     if (!/^[0-9]{4}$/.test(code)) return ''
-    return sensorTypeOf(sensor) + '|' + code + '|' + String(sensor.serial || '')
+    return sensorTypeOf(sensor) + '|' + code + '|' + String(sensor.serial || '') + '|' + dexcomMode(sensor)
   }
   const uid = String(sensor.uidHex || sensor.uid || '')
     .replace(/[^0-9a-fA-F]/g, '')

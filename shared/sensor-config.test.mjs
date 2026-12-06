@@ -1,5 +1,7 @@
 import {
   SENSOR_TYPE,
+  dexcomMode,
+  dexcomSlot,
   isDexcomSensor,
   looksLikeScan,
   parseScanJson,
@@ -38,7 +40,12 @@ check('libre stale 3 min', staleAfterMs(withoutType) === 3 * 60 * 1000)
 
 const one = parseScanJson(JSON.stringify({ schema: '2', sensorType: '769', code: '1234', serial: 'DX1' }))
 check('one+ type', one.sensorType === 769 && one.code === '1234' && one.serial === 'DX1')
-check('one+ fingerprint', scanFingerprint(one) === '769|1234|DX1')
+check('one+ fingerprint', scanFingerprint(one) === '769|1234|DX1|coexist')
+check('mode defaults to coexist on slot 03', one.mode === 'coexist' && dexcomSlot(one) === 3)
+const primary = parseScanJson(JSON.stringify({ sensorType: '769', code: '1234', mode: 'PRIMARY' }))
+check('primary mode uses slot 02', primary.mode === 'primary' && dexcomSlot(primary) === 2)
+check('unknown mode is coexist', dexcomMode({ mode: 'other' }) === 'coexist')
+check('mode change is a new setup', scanFingerprint(primary) !== scanFingerprint({ ...primary, mode: 'coexist' }))
 check('one+ looks like scan', looksLikeScan('{"sensorType":"769","code":"1234"}'))
 check('one+ interval 5 min', readingIntervalMs(one) === 300000)
 check('one+ stale 11 min', staleAfterMs(one) === 11 * 60 * 1000)

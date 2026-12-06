@@ -1,26 +1,34 @@
-import { createHash, createCipheriv, createVerify, createSign, generateKeyPairSync } from 'node:crypto'
-import { bigIntAvailable, generator, isOnCurve, multiplyGenerator, order, prime, timeScalarMul, to32, uncompressed } from './p256.js'
-import { sha256 } from './sha256.js'
-import { challengeMac, encryptBlock } from './aes128.js'
-import {
+// Known-answer vectors and party ids from xDrip+ (libkeks, KeksCryptoTest;
+// GPL-3.0-or-later, JamOrHam): https://github.com/NightscoutFoundation/xDrip
+import { createECDH, createHash, createCipheriv, createVerify, createSign, generateKeyPairSync, randomBytes } from 'node:crypto'
+
+// The watch has no BigInt. Remove it so any leftover use fails here.
+delete globalThis.BigInt
+
+const { equal, generator, isOnCurve, multiplyGenerator, order, pointsEqual, prime, setPause, small, timeScalarMul, to32, uncompressed } = await import('./p256.js')
+const { sha256 } = await import('./sha256.js')
+const { challengeMac, encryptBlock } = await import('./aes128.js')
+const {
   PARTY_CLIENT,
   PARTY_SENSOR,
+  SHORT_SECRET_BITS,
   authHash,
   encodePacket,
   keyPair,
   parsePacket,
   passwordInt,
+  randomScalar,
   round12,
   round3,
   shortSharedKey,
   validateRound12,
   validateRound3,
   zeroKnowledgeHash
-} from './jpake.js'
-import { fromBytes } from './p256.js'
-import { appCertificates, appKeyDer, appPrivateKey, embeddedPublicPoint } from './certs.js'
-import { sign } from './ecdsa.js'
-import {
+} = await import('./jpake.js')
+const { fromBytes } = await import('./p256.js')
+const { appCertificates, appKeyDer, appPrivateKey, embeddedPublicPoint } = await import('./certs.js')
+const { prepareSign, sign, signNonceFromHex, signNonceToHex, signPrepared } = await import('./ecdsa.js')
+const {
   authReply,
   authRequest,
   backfillRequest,
@@ -31,7 +39,7 @@ import {
   parseEgv,
   readingFromEgv,
   splitPackets
-} from './frames.js'
+} = await import('./frames.js')
 
 function hex(s) {
   return Uint8Array.from(s.match(/../g).map((b) => parseInt(b, 16)))
@@ -49,17 +57,24 @@ function check(name, cond) {
   console.log('ok', name)
 }
 
-if (!bigIntAvailable()) throw new Error('BigInt required')
-
-check('prime is p-256', prime().toString(16).startsWith('ffffffff00000001'))
+check('BigInt is gone for this run', typeof BigInt === 'undefined')
+check('prime is p-256', hexs(to32(prime())).startsWith('ffffffff00000001'))
 const G = generator()
 check('generator on curve', isOnCurve(G))
-const twoG = multiplyGenerator(BigInt(2))
+const twoG = await multiplyGenerator(small(2))
 check(
   '2G',
   hexs(to32(twoG.x)) === '7cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978'
 )
-check('nG is infinity', multiplyGenerator(order()) === null)
+check('nG is infinity', await multiplyGenerator(order()) === null)
+for (let i = 0; i < 8; i++) {
+  const ecdh = createECDH('prime256v1')
+  const priv = i === 0 ? Buffer.from('00'.repeat(31) + '01', 'hex') : randomBytes(32)
+  priv[0] &= 0x7f
+  ecdh.setPrivateKey(priv)
+  eq(uncompressed(await multiplyGenerator(fromBytes(priv))), ecdh.getPublicKey(), 'public key matches node ' + i)
+}
+check('public keys match node', true)
 
 const abc = sha256(new TextEncoder().encode('abc'))
 eq(abc, hex('ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'), 'sha abc')
@@ -75,11 +90,11 @@ const token = Uint8Array.from([1, 2, 3, 4, 5, 6, 7, 8])
 eq(challengeMac(macKey, token), hex('76fdaee906c3110d'), 'recorded challenge mac')
 eq(authHash(macKey, token), hex('76fdaee906c3110d'), 'authHash alias')
 
-// xDrip+ KeksCryptoTest known answers, recorded on Bouncy Castle 1.68.
+// Known answers from xDrip+ KeksCryptoTest, recorded on Bouncy Castle 1.68.
 const CLIENT_PARTY = new TextEncoder().encode('client-party')
 const SENSOR_PARTY = new TextEncoder().encode('sensor-party')
-const keyA = keyPair(fromBytes(hex('11'.repeat(32))))
-const keyB = keyPair(fromBytes(hex('22'.repeat(32))))
+const keyA = await keyPair(fromBytes(hex('11'.repeat(32))))
+const keyB = await keyPair(fromBytes(hex('22'.repeat(32))))
 const sensor1 = parsePacket(hex(
   '51a7580833898ea1b183cbd7350a4099078c6ef1c1e18e970cd7683035f25e7d0110522712b0b5a7cff081685486984a' +
   '94e6831edac46e7360fa9d834a7a81a1edeab6fc45c97110bc9f7cef0becace85bfc768d33d409ff64c4c7e0c922e1ff' +
@@ -98,49 +113,63 @@ const sensor3 = parsePacket(hex(
   '966e0a75e8a8b8c59e59b032469ed58c82bf164915bf2928ef575054703c9a5c7248adfce990688c7b989191413733f6' +
   '8fc35957ba44994c07b441a70aa18d86'
 ))
-check('recorded round1', validateRound12(sensor1, SENSOR_PARTY))
-check('recorded round2', validateRound12(sensor2, SENSOR_PARTY))
-const ours = round3(keyA.pub, keyB.priv, sensor1.pub, sensor2.pub, '123456', CLIENT_PARTY)
+check('recorded round1', await validateRound12(sensor1, SENSOR_PARTY))
+check('recorded round2', await validateRound12(sensor2, SENSOR_PARTY))
+const ours = await round3(keyA.pub, keyB.priv, sensor1.pub, sensor2.pub, '123456', CLIENT_PARTY)
 eq(
   ours.bytes.subarray(0, 64),
   hex('869c88768b238d9a0032b4b7fa3f27720ead967bbb7c63c4d9106d25e3c791e2592843004e57e21abee19a77d43c88cb1769bd5ab7c51ab6a5eb6f35f6222eca'),
   'recorded round3 points'
 )
-check('recorded round3', validateRound3(keyA.pub, keyB.pub, sensor1.pub, sensor3, SENSOR_PARTY))
+check('recorded round3', await validateRound3(keyA.pub, keyB.pub, sensor1.pub, sensor3, SENSOR_PARTY))
 eq(
-  shortSharedKey(sensor3.pub, sensor2.pub, keyB.priv, '123456'),
+  await shortSharedKey(sensor3.pub, sensor2.pub, keyB.priv, '123456'),
   hex('33e4b5478bf3727d3a676fd6adb75f44'),
   'recorded short key'
 )
-const zk = zeroKnowledgeHash(G, keyPair(fromBytes(hex('05'))).pub, keyPair(fromBytes(hex('07'))).pub, CLIENT_PARTY)
-check('zk hash', zk.toString(16) === '2086b293f8edf0eedd87ac1e22d1413c343619eb1614aaedce04848f052ef2c7')
+const zk = zeroKnowledgeHash(G, (await keyPair(fromBytes(hex('05')))).pub, (await keyPair(fromBytes(hex('07')))).pub, CLIENT_PARTY)
+check('zk hash', hexs(to32(zk)) === '2086b293f8edf0eedd87ac1e22d1413c343619eb1614aaedce04848f052ef2c7')
 
 // Both sides, same 4-digit code, agree. Wrong code does not.
-const a1 = keyPair()
-const a2 = keyPair()
-const b1 = keyPair()
-const b2 = keyPair()
-const aR1 = round12(a1, PARTY_CLIENT)
-const aR2 = round12(a2, PARTY_CLIENT)
-const bR1 = round12(b1, PARTY_SENSOR)
-const bR2 = round12(b2, PARTY_SENSOR)
-check('live r1', validateRound12(parsePacket(bR1.bytes), PARTY_SENSOR))
-check('live r2', validateRound12(parsePacket(bR2.bytes), PARTY_SENSOR))
-const aR3 = round3(a1.pub, a2.priv, parsePacket(bR1.bytes).pub, parsePacket(bR2.bytes).pub, '1155', PARTY_CLIENT)
-const bR3 = round3(b1.pub, b2.priv, parsePacket(aR1.bytes).pub, parsePacket(aR2.bytes).pub, '1155', PARTY_SENSOR)
-check('live r3 a', validateRound3(a1.pub, a2.pub, parsePacket(bR1.bytes).pub, parsePacket(bR3.bytes), PARTY_SENSOR))
-const ka = shortSharedKey(parsePacket(bR3.bytes).pub, parsePacket(bR2.bytes).pub, a2.priv, '1155')
-const kb = shortSharedKey(parsePacket(aR3.bytes).pub, parsePacket(aR2.bytes).pub, b2.priv, '1155')
+const a1 = await keyPair()
+const a2 = await keyPair()
+const b1 = await keyPair()
+const b2 = await keyPair()
+const aR1 = await round12(a1, PARTY_CLIENT)
+const aR2 = await round12(a2, PARTY_CLIENT)
+const bR1 = await round12(b1, PARTY_SENSOR)
+const bR2 = await round12(b2, PARTY_SENSOR)
+check('live r1', await validateRound12(parsePacket(bR1.bytes), PARTY_SENSOR))
+check('live r2', await validateRound12(parsePacket(bR2.bytes), PARTY_SENSOR))
+const aR3 = await round3(a1.pub, a2.priv, parsePacket(bR1.bytes).pub, parsePacket(bR2.bytes).pub, '1155', PARTY_CLIENT)
+const bR3 = await round3(b1.pub, b2.priv, parsePacket(aR1.bytes).pub, parsePacket(aR2.bytes).pub, '1155', PARTY_SENSOR)
+check('live r3 a', await validateRound3(a1.pub, a2.pub, parsePacket(bR1.bytes).pub, parsePacket(bR3.bytes), PARTY_SENSOR))
+const ka = await shortSharedKey(parsePacket(bR3.bytes).pub, parsePacket(bR2.bytes).pub, a2.priv, '1155')
+const kb = await shortSharedKey(parsePacket(aR3.bytes).pub, parsePacket(aR2.bytes).pub, b2.priv, '1155')
 eq(ka, kb, 'both sides agree')
-const wrong = shortSharedKey(parsePacket(bR3.bytes).pub, parsePacket(bR2.bytes).pub, a2.priv, '1156')
+const wrong = await shortSharedKey(parsePacket(bR3.bytes).pub, parsePacket(bR2.bytes).pub, a2.priv, '1156')
 check('wrong code differs', hexs(wrong) !== hexs(ka))
+
+// The watch's short key pair B: proofs still verify and both sides agree.
+{
+  const s2 = await keyPair(randomScalar(SHORT_SECRET_BITS))
+  check('short secret is short', s2.priv.slice(6).every((limb) => limb === 0))
+  const sR2 = await round12(s2, PARTY_CLIENT)
+  check('short r2 proof verifies', await validateRound12(parsePacket(sR2.bytes), PARTY_CLIENT))
+  const sR3 = await round3(a1.pub, s2.priv, parsePacket(bR1.bytes).pub, parsePacket(bR2.bytes).pub, '1155', PARTY_CLIENT)
+  const tR3 = await round3(b1.pub, b2.priv, parsePacket(aR1.bytes).pub, parsePacket(sR2.bytes).pub, '1155', PARTY_SENSOR)
+  check('short r3 proof verifies', await validateRound3(b1.pub, b2.pub, parsePacket(aR1.bytes).pub, parsePacket(sR3.bytes), PARTY_CLIENT))
+  const k1 = await shortSharedKey(parsePacket(tR3.bytes).pub, parsePacket(bR2.bytes).pub, s2.priv, '1155')
+  const k2 = await shortSharedKey(parsePacket(sR3.bytes).pub, parsePacket(sR2.bytes).pub, b2.priv, '1155')
+  eq(k1, k2, 'short secret: both sides agree')
+}
 check(
   '6 digit gains 00 prefix',
-  passwordInt('123456') === fromBytes(Uint8Array.from([0x30, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36]))
+  equal(passwordInt('123456'), fromBytes(Uint8Array.from([0x30, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36])))
 )
-check('4 digit is ascii', passwordInt('1155') === fromBytes(new TextEncoder().encode('1155')))
+check('4 digit is ascii', equal(passwordInt('1155'), fromBytes(new TextEncoder().encode('1155'))))
 
-const pub = multiplyGenerator(fromBytes(appPrivateKey()))
+const pub = await multiplyGenerator(fromBytes(appPrivateKey()))
 check(
   'app key matches cert point',
   hexs(to32(pub.x)).startsWith('5118c35e9e41e7e0654fee801c52a9')
@@ -148,11 +177,11 @@ check(
 
 const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
 const msg = hex('000102030405060708090a0b0c0d0e0f')
-const raw = sign(fromBytes(Buffer.from(privateKey.export({ type: 'sec1', format: 'der' })).subarray(7, 39)), msg)
+const raw = await sign(fromBytes(Buffer.from(privateKey.export({ type: 'sec1', format: 'der' })).subarray(7, 39)), msg)
 // The scalar sits in the SEC1 encoding; pull it from JWK instead.
 const jwk = privateKey.export({ format: 'jwk' })
 const d = fromBytes(Buffer.from(jwk.d, 'base64url'))
-const sig = sign(d, msg)
+const sig = await sign(d, msg)
 const der = createSign('SHA256').update(msg).sign({ key: privateKey, dsaEncoding: 'der' })
 const verify = createVerify('SHA256')
 verify.update(msg)
@@ -181,6 +210,18 @@ function rawToDer(rawSig) {
 }
 check('ecdsa verifies', verify.verify(publicKey, rawToDer(sig)))
 
+// Prepared nonce: same signature as sign() with that nonce, and it verifies.
+{
+  const k = fromBytes(randomBytes(32))
+  const pre = signNonceFromHex(signNonceToHex(await prepareSign(k)))
+  const fast = signPrepared(d, msg, pre)
+  check('prepared signature equals sign()', hexs(fast) === hexs(await sign(d, msg, k)))
+  const v2 = createVerify('SHA256')
+  v2.update(msg)
+  check('prepared signature verifies', v2.verify(publicKey, rawToDer(fast)))
+  check('malformed stored nonce rejected', signNonceFromHex({ r: '00', kInv: '' }) === null)
+}
+
 const egv = parseEgv(hex('4e00d507000009000001050061000601ffff0e'))
 check('egv glucose', egv && egv.glucose === 97 && egv.sequence === 9 && egv.age === 5 && egv.txTime === 0x7d5 && egv.rate === 0.1)
 const reading = readingFromEgv(egv, 1_000_000)
@@ -193,6 +234,7 @@ const parts = splitPackets(hex('00'.repeat(45)), 20)
 check('split', parts.length === 3 && parts[2].length === 5 && joinPackets(parts).length === 45)
 const req = authRequest(hex('0011223344556677'))
 check('auth req', hexs(req) === '02001122334455667702')
+check('auth req slot 03', hexs(authRequest(hex('0011223344556677'), 3)) === '02001122334455667703')
 check('auth reply', hexs(authReply(hex('0102030405060708'))) === '040102030405060708')
 const ch = parseAuthChallenge(hex('03' + '11'.repeat(8) + '22'.repeat(8)))
 eq(ch.echo, hex('11'.repeat(8)), 'echo')
@@ -200,9 +242,33 @@ eq(ch.challenge, hex('22'.repeat(8)), 'chal')
 check('status', parseAuthStatus(hex('050101')).authenticated && parseAuthStatus(hex('050101')).bonded)
 const bf = backfillRequest(0x10, 0x20)
 check('backfill cmd', hexs(bf) === '591000000020000000')
-check('packet roundtrip', parsePacket(encodePacket(G, twoG, BigInt(3))).hash === BigInt(3))
+check('packet roundtrip', equal(parsePacket(encodePacket(G, twoG, small(3))).hash, small(3)))
 
-const timed = timeScalarMul()
+// Time slicing: with a 0 ms slice the hook runs on every loop step.
+{
+  const k = fromBytes(hex('54fd40eafbe36079e92056a79b7b69c672fb35452179a3f3a30c00402c4a71c3'))
+  const plain = await multiplyGenerator(k)
+  let pauses = 0
+  setPause(async () => {
+    pauses++
+  }, 0)
+  const sliced = await multiplyGenerator(k)
+  check('sliced multiply gives the same point', pointsEqual(plain, sliced))
+  check('sliced multiply pauses often', pauses > 100)
+  setPause(async () => {
+    throw Object.assign(new Error('stop'), { code: 'stopped' })
+  }, 0)
+  let code = ''
+  try {
+    await multiplyGenerator(k)
+  } catch (e) {
+    code = e.code
+  }
+  check('a throwing hook aborts the multiply', code === 'stopped')
+  setPause(null)
+}
+
+const timed = await timeScalarMul()
 check('scalar mul finishes', timed.ok && timed.ms >= 0)
 
 // xDrip+ libkeks Config stores the party ids as hex read by Util.hexStringToByteArray,
@@ -215,7 +281,7 @@ function xdripHex(str) {
 check('xDrip ALICE is client', hexs(xdripHex('36C69656E647')) === hexs(PARTY_CLIENT))
 check('xDrip BOB is server', hexs(xdripHex('375627675627')) === hexs(PARTY_SENSOR))
 
-const keyPoint = uncompressed(multiplyGenerator(fromBytes(appPrivateKey())))
+const keyPoint = uncompressed(await multiplyGenerator(fromBytes(appPrivateKey())))
 check('key matches the point in keks_p3', hexs(embeddedPublicPoint(appKeyDer())) === hexs(keyPoint))
 check('key matches the point in keks_p2', hexs(embeddedPublicPoint(appCertificates()[1])) === hexs(keyPoint))
 

@@ -1,4 +1,4 @@
-import { createWidget, deleteWidget, widget, prop, event, align, setStatusBarVisible } from '@zos/ui'
+import { createWidget, deleteWidget, widget, prop, event, align, setStatusBarVisible, getTextLayout } from '@zos/ui'
 import { clearLaunchAppTimeout } from '@zos/router'
 import { showToast, onGesture, GESTURE_RIGHT } from '@zos/interaction'
 import { cancel as alarmCancel, getAllAlarms, set as alarmSet } from '@zos/alarm'
@@ -7,7 +7,9 @@ import {
   pauseDropWristScreenOff,
   pausePalmScreenOff,
   resetDropWristScreenOff,
-  resetPalmScreenOff
+  resetPalmScreenOff,
+  setPageBrightTime,
+  resetPageBrightTime
 } from '@zos/display'
 import { Battery } from '@zos/sensor'
 import { BasePage } from '@zeppos/zml/base-page'
@@ -81,6 +83,10 @@ import {
   INFO_TITLE,
   INFO_ROWS,
   INFO_BACK_BTN,
+  LOG_TITLE,
+  LOG_VIEW,
+  LOG_TEXT,
+  LOG_BACK_BTN,
   CAL_TITLE,
   CAL_HINT,
   CAL_SENSOR,
@@ -102,7 +108,7 @@ import {
 import { push } from '@zos/router'
 import { createSensorClient, getHeldClient, holdClient, clearHeldClient } from '../shared/sensor-client'
 import { createDexcomClient } from '../shared/dexcom-client'
-import { isDexcomSensor, sensorLabel, staleAfterMs, readingIntervalMs } from '../shared/sensor-config'
+import { dexcomMode, isDexcomSensor, sensorLabel, staleAfterMs, readingIntervalMs } from '../shared/sensor-config'
 import {
   applyCompanionScanJson,
   applyScanJsonIfNew,
@@ -147,14 +153,17 @@ import {
   getNoticeAccepted,
   setNoticeAccepted,
   getUserStopped,
-  setUserStopped
+  setUserStopped,
+  clearDexcomPauses,
+  releaseWatchBond
 } from '../shared/session'
 import {
   zoneForMmol,
   postGlucoseAlarm,
   postSignalAlarm,
   playTestAlert,
-  stopAlertAudio
+  stopAlertAudio,
+  buzz
 } from '../shared/alarms'
 import { applyCalFit } from '../shared/cal-fit'
 import { fitScaleTicks } from '../shared/chart-ticks'
@@ -229,7 +238,7 @@ const SELF_RELAUNCH_DELAY_S = 180
 const BLE_STUCK_NAG_MS = 10 * 60 * 1000
 /** Short sensor line for toasts: the Libre patch, or the Dexcom type and code. */
 function sensorTag(sensor) {
-  if (isDexcomSensor(sensor)) return sensorLabel(sensor) + ' · code ' + sensor.code
+  if (isDexcomSensor(sensor)) return sensorLabel(sensor) + ' · code ' + sensor.code + ' · ' + dexcomMode(sensor)
   return 'patch ' + sensor.patchInfoHex
 }
 
@@ -267,6 +276,33 @@ function relaxPageAwake() {
   try {
     resetPalmScreenOff()
   } catch (e) {}
+}
+
+/**
+ * Dexcom key building and pairing run for tens of seconds, and the page
+ * (with the maths) closes when the screen goes off. Keep it on meanwhile.
+ */
+const DEXCOM_AWAKE_MS = 3 * 60 * 1000
+let screenHeld = false
+
+function holdScreen(on) {
+  if (on === screenHeld) return
+  screenHeld = on
+  if (on) {
+    try {
+      setPageBrightTime({ brightTime: DEXCOM_AWAKE_MS })
+    } catch (e) {}
+    try {
+      pauseDropWristScreenOff({ duration: DEXCOM_AWAKE_MS })
+    } catch (e) {}
+    try {
+      pausePalmScreenOff({ duration: DEXCOM_AWAKE_MS })
+    } catch (e) {}
+  } else {
+    try {
+      resetPageBrightTime()
+    } catch (e) {}
+  }
 }
 
 const DELTA_MIN_MS = 4.5 * 60 * 1000
@@ -1031,6 +1067,13 @@ Page(
 
     onResume() {
       this.uiPaused = false
+      try {
+        trace('ui resume')
+      } catch (e) {}
+      // A Dexcom bond step waits for the user while a pairing popup is up.
+      try {
+        if (this.pageClient && this.pageClient.uiPaused) this.pageClient.uiPaused(false)
+      } catch (e) {}
       this.touchUiAlive()
       this.ensurePoll()
       // The screen was off: always come back on the watch face. The
@@ -1051,6 +1094,9 @@ Page(
 
     onPause() {
       this.uiPaused = true
+      try {
+        if (this.pageClient && this.pageClient.uiPaused) this.pageClient.uiPaused(true)
+      } catch (e) {}
       this.clearFaceTimer()
       if (this.view !== 'face' || this.settingsOpen) this.faceOnResume = true
       try {
@@ -1065,6 +1111,7 @@ Page(
     },
 
     onDestroy() {
+      holdScreen(false)
       if (this.syncWatchdog) {
         clearTimeout(this.syncWatchdog)
         this.syncWatchdog = null
@@ -1153,6 +1200,45 @@ Page(
         .catch(() => {})
     },
 
+    /**
+     * One request to the side service with a deadline. Rejects on timeout,
+     * on a messaging error, or when there is no phone link at all.
+     */
+    askSideService(method, params, ms) {
+      return new Promise((resolve, reject) => {
+        if (!this.request) {
+          reject(new Error('no phone link'))
+          return
+        }
+        let settled = false
+        const timer = setTimeout(() => {
+          if (settled) return
+          settled = true
+          reject(new Error('timeout'))
+        }, ms || 5000)
+        try {
+          this.request({ method: method, params: params || {} })
+            .then((reply) => {
+              if (settled) return
+              settled = true
+              clearTimeout(timer)
+              resolve(reply)
+            })
+            .catch((e) => {
+              if (settled) return
+              settled = true
+              clearTimeout(timer)
+              reject(e instanceof Error ? e : new Error(String((e && (e.message || e.code)) || e)))
+            })
+        } catch (e) {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          reject(e)
+        }
+      })
+    },
+
     pushCalToPhone() {
       if (!this.request) return
       try {
@@ -1212,9 +1298,17 @@ Page(
       }
     },
 
+    /** Dexcom curve maths waits while the user is in the menu (taps stay quick). */
+    holdSensorMaths(on) {
+      try {
+        if (this.pageClient && this.pageClient.holdMaths) this.pageClient.holdMaths(!!on)
+      } catch (e) {}
+    },
+
     openSettings() {
       if (this.settingsOpen) return
       this.settingsOpen = true
+      this.holdSensorMaths(true)
       this.clearFaceTimer()
       this.overlayW = []
       const add = (w) => {
@@ -1393,6 +1487,10 @@ Page(
         alarmsSub: fmtMmol(alarms.low.mmol) + ' – ' + fmtMmol(alarms.high.mmol) + ' mmol/L',
         calSub: fit && fit.n > 0 ? 'Active · n=' + fit.n : 'Blood glucose ref',
         infoSub: serial ? serial + ' · #' + getUnlockCount() : 'Sensor & status',
+        logSub:
+          this.logState && (this.sendingLog || Date.now() - (this.logStateAt || 0) < SYNC_STATE_KEEP_MS)
+            ? this.logState
+            : '',
         nearbySub: this.lastSyncStats
           ? this.lastSyncStats.adverts + ' seen by the last sync'
           : 'Seen by the last sync'
@@ -1407,6 +1505,7 @@ Page(
         this.infoOpen ||
         this.calOpen ||
         this.nearbyOpen ||
+        this.logOpen ||
         this.confirmOpen
       ) {
         return
@@ -1468,6 +1567,7 @@ Page(
       else if (id === 'cal') this.openCalibrate()
       else if (id === 'info') this.openInfo()
       else if (id === 'log') this.sendLog()
+      else if (id === 'viewlog') this.openLogView()
       else if (id === 'dexcom-spike') {
         try {
           push({ url: 'page/dexcom-spike' })
@@ -1608,6 +1708,10 @@ Page(
         trace('user connect')
       } catch (e) {}
       setUserStopped(false)
+      // Connect is an explicit retry: lift a rejected-code / rejected-key pause,
+      // and allow pairing again when the bonded key is gone (rebond).
+      clearDexcomPauses()
+      releaseWatchBond()
       const old = this.pageClient || getHeldClient()
       this.pageClient = null
       clearHeldClient()
@@ -1927,7 +2031,7 @@ Page(
         dex
           ? String(sensor.code || '—')
           : String(sensor.unlockCode != null ? sensor.unlockCode : '') + ' · #' + getUnlockCount(),
-        dex ? sensorLabel(sensor) : String(sensor.patchInfoHex || '—'),
+        dex ? sensorLabel(sensor) + ' · ' + dexcomMode(sensor) : String(sensor.patchInfoHex || '—'),
         (cal ? cal.i2 + '/' + cal.i3 + '/' + cal.i4 + '/' + cal.i6 : 'none') +
           ' · n=' +
           fit.n,
@@ -2141,6 +2245,8 @@ Page(
     closeSettings() {
       if (!this.settingsOpen) return
       this.settingsOpen = false
+      this.holdSensorMaths(false)
+      this.closeLogView(false)
       this.closeTimeframe()
       this.closeAlarms(false)
       this.closeCalibrate()
@@ -2167,12 +2273,20 @@ Page(
       this.armFaceTimer()
     },
 
+    /** Send log progress, shown as the menu row's subtitle (toasts can hide behind the menu). */
+    setLogState(text) {
+      this.logState = text || ''
+      this.logStateAt = Date.now()
+      this.refreshMenu()
+    },
+
     sendLog() {
       if (this.sendingLog) {
-        showToast({ text: 'Already sending' })
+        this.setLogState(this.logState || 'Already sending')
         return
       }
       if (!this.request) {
+        this.setLogState('Phone not connected')
         showToast({ text: 'Phone not connected' })
         return
       }
@@ -2181,33 +2295,132 @@ Page(
       } catch (e) {}
       const text = readTraceTail(24000)
       if (!text) {
-        showToast({ text: 'No log yet' })
+        this.setLogState('No log yet')
         return
       }
       const CHUNK = 3500
+      const PART_TIMEOUT_MS = 15000
       const total = Math.ceil(text.length / CHUNK) || 1
+      const kb = (text.length / 1024).toFixed(1) + ' kB'
       this.sendingLog = true
-      showToast({ text: 'Sending log…' })
+      this.holdSensorMaths(true)
+      this.setLogState('Sending 1/' + total + '…')
+      const finish = (msg, ok, why) => {
+        this.sendingLog = false
+        // Still in the menu: keep holding; closeSettings releases it.
+        if (!this.settingsOpen) this.holdSensorMaths(false)
+        this.setLogState(msg)
+        showToast({ text: ok ? 'Log sent · ' + kb : msg })
+        try {
+          trace('log send ' + (ok ? 'ok ' : 'failed ') + text.length + 'b ' + msg + (why ? ' · ' + why : ''))
+        } catch (e) {}
+      }
       const send = (part) => {
         const start = part * CHUNK
+        let settled = false
+        const timer = setTimeout(() => {
+          if (settled) return
+          settled = true
+          finish('Phone not reachable · try again', false)
+        }, PART_TIMEOUT_MS)
         this.request({
           method: 'PUT_LOG',
           params: { part: part, total: total, text: text.slice(start, start + CHUNK) }
         })
           .then(() => {
+            if (settled) return
+            settled = true
+            clearTimeout(timer)
             if (part + 1 < total) {
+              this.setLogState('Sending ' + (part + 2) + '/' + total + '…')
               send(part + 1)
               return
             }
-            this.sendingLog = false
-            showToast({ text: 'Log sent · ' + text.length + 'b' })
+            finish('Sent ' + kb + ' · Zepp app → AmazCGM', true)
           })
-          .catch(() => {
-            this.sendingLog = false
-            showToast({ text: 'Send failed' })
+          .catch((e) => {
+            if (settled) return
+            settled = true
+            clearTimeout(timer)
+            // What the Zepp messaging layer said, for the log.
+            let why = ''
+            try {
+              why = 'part ' + (part + 1) + '/' + total + ': ' + String((e && (e.message || e.code)) || e).slice(0, 80)
+            } catch (err) {}
+            finish('Send failed · try again', false, why)
           })
       }
       send(0)
+    },
+
+    /** The latest trace lines on the watch itself, newest first. */
+    openLogView() {
+      if (this.logOpen) return
+      this.hideSettingsMenu()
+      this.logOpen = true
+      this.logW = []
+      const add = (w) => {
+        if (w) this.logW.push(w)
+        return w
+      }
+      let body = ''
+      try {
+        flushTrace()
+        const raw = String(readTraceTail(12000) || '').split('\n--- svc ---\n')[0]
+        const lines = raw.split('\n').filter((l) => l)
+        body = lines
+          .slice(-80)
+          .reverse()
+          .map((l) => l.replace(/^(\d\d:\d\d:\d\d)\.\d{3}/, '$1'))
+          .join('\n')
+      } catch (e) {}
+      if (!body) body = 'No log yet'
+      try {
+        add(createWidget(widget.FILL_RECT, { x: 0, y: 0, w: W, h: H, color: 0x000000 }))
+      } catch (e) {}
+      add(createWidget(widget.TEXT, LOG_TITLE))
+      let textH = 0
+      try {
+        const size = getTextLayout(body, { text_size: LOG_TEXT.text_size, text_width: LOG_TEXT.w, wrapped: 1 })
+        textH = size && size.height ? size.height : 0
+      } catch (e) {}
+      if (!textH) {
+        // Rough fallback: characters per line from the font size.
+        const perLine = Math.max(10, Math.floor(LOG_TEXT.w / (LOG_TEXT.text_size * 0.55)))
+        let rows = 0
+        body.split('\n').forEach((l) => (rows += Math.max(1, Math.ceil(l.length / perLine))))
+        textH = rows * Math.round(LOG_TEXT.text_size * 1.3)
+      }
+      try {
+        const view = add(
+          createWidget(widget.VIEW_CONTAINER, {
+            ...LOG_VIEW,
+            scroll_enable: true
+          })
+        )
+        if (view) {
+          view.createWidget(widget.TEXT, { ...LOG_TEXT, h: Math.max(LOG_VIEW.h, textH + 20), text: body })
+        }
+      } catch (e) {}
+      add(
+        createWidget(widget.BUTTON, {
+          ...LOG_BACK_BTN,
+          click_func: () => this.closeLogView(true)
+        })
+      )
+    },
+
+    closeLogView(showMenu) {
+      if (!this.logOpen) return
+      this.logOpen = false
+      const list = this.logW || []
+      this.logW = []
+      for (let i = 0; i < list.length; i++) {
+        try {
+          deleteWidget(list[i])
+        } catch (e) {}
+      }
+      if (showMenu) this.showSettingsMenu()
     },
 
     applySettingsIncoming(text, source, force) {
@@ -2394,6 +2607,7 @@ Page(
             this.lastSyncStats = result.stats || null
             if (result.json) {
               trace('sync done ble')
+              clearDexcomPauses()
               this.applySettingsIncoming(result.json, 'Bluetooth', true)
               let serial = ''
               try {
@@ -2406,6 +2620,8 @@ Page(
             }
             if (result.upToDate) {
               trace('sync done up-to-date')
+              // A Sync is an explicit retry, even when nothing changed.
+              clearDexcomPauses()
               const watch = getSensor()
               showToast({ text: 'Up to date · ' + (watch.serial || 'sensor') + ' · Bluetooth' })
               this.setSyncState('Up to date · Bluetooth')
@@ -2959,14 +3175,21 @@ Page(
           relaxPageAwake()
           this.setConnected(false)
         },
-        onKeepAwake: (on) => {
-          if (on) keepHandshakeAwake()
-          else {
+        onKeepAwake: (on, opts) => {
+          if (on) {
+            keepHandshakeAwake()
+            if (opts && opts.screen) holdScreen(true)
+          } else {
+            holdScreen(false)
             keepPageAwake()
             relaxPageAwake()
           }
         },
         onUnlockRejected: (n) => this.recoverFromRejectedUnlock(n),
+        // Dexcom pairing maths on the phone (shared/dexcom/assist.js).
+        onAssist: (method, params, ms) => this.askSideService(method, params, ms),
+        // The watch is about to show a pairing request the user must accept.
+        onAttention: () => buzz(400),
         onBleStuck: () => {
           this.noteBleStuck()
         }

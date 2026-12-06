@@ -5,8 +5,8 @@
     "appName": "AmazCGM",
     "appType": "app",
     "version": {
-      "code": 201,
-      "name": "1.9.0"
+      "code": 202,
+      "name": "1.9.1-rc"
     },
     "icon": "icon.png",
     "vender": "vstoianov",

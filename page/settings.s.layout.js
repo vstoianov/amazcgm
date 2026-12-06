@@ -122,7 +122,8 @@ export function buildMenuItems(meta) {
     { id: 'alarms', label: 'Alarms', sub: m.alarmsSub || '3.9 – 10.0 mmol/L' },
     { id: 'cal', label: 'Calibrate', sub: m.calSub || 'Blood glucose ref' },
     { id: 'info', label: 'Info', sub: m.infoSub || 'Sensor & status' },
-    { id: 'log', label: 'Send log', sub: 'Diagnostics' },
+    { id: 'viewlog', label: 'View log', sub: 'Latest lines, on the watch' },
+    { id: 'log', label: 'Send log', sub: m.logSub || 'To Zepp app → AmazCGM' },
     { id: 'dexcom-spike', label: 'Dexcom check', sub: 'J-PAKE probe, P-256 timing' },
     { id: 'nearby', label: 'Nearby devices', sub: m.nearbySub || 'Seen by the last sync' },
     { id: 'back', label: 'Back', sub: 'Return to chart' }
@@ -300,6 +301,27 @@ export const INFO_ROWS = [
 ]
 
 export const INFO_BACK_BTN = backButton()
+
+// Log Screen: the latest trace lines, newest first, scrolling.
+export const LOG_TITLE = screenTitle('Log')
+const LOG_TOP = TITLE_Y + TITLE_H + sp(4)
+export const LOG_VIEW = {
+  x: INSET_X,
+  y: LOG_TOP,
+  w: CONTENT_W,
+  h: BACK_Y - LOG_TOP - sp(8)
+}
+export const LOG_TEXT = {
+  x: 0,
+  y: 0,
+  w: CONTENT_W,
+  color: COLORS.text,
+  text_size: sp(17),
+  align_h: align.LEFT,
+  align_v: align.TOP,
+  text_style: text_style.WRAP
+}
+export const LOG_BACK_BTN = backButton()
 
 // Calibration Screen
 export const CAL_TITLE = screenTitle('Calibrate')

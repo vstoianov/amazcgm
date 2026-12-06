@@ -7,10 +7,17 @@ import { register } from 'node:module'
 
 register('./test-mocks/hooks.mjs', import.meta.url)
 
+// The watch has no BigInt. Remove it so any leftover use fails here.
+delete globalThis.BigInt
+
 const { createDexcomClient } = await import('../dexcom-client.js')
 const { instances } = await import('./test-mocks/ble-master.mjs')
-const { mock } = await import('./test-mocks/session.mjs')
+const { mock, clearDexcomPauses, releaseWatchBond } = await import('./test-mocks/session.mjs')
 const { fakeSensor, hexs, makeEgv, makeRecord } = await import('./fake-sensor.mjs')
+const { pauseSlice } = await import('./p256.js')
+const { handleAssist } = await import('./assist.js')
+const { lines: traceLines } = await import('./test-mocks/trace.mjs')
+const { Time } = await import('@zos/sensor')
 
 let n = 0
 function check(name, cond) {
@@ -34,21 +41,35 @@ function wait(ms) {
 
 const ADVERT = { dev_addr: 'aabbccddeeff', dev_name: 'DX02AB' }
 
-function setup(code, opts) {
+async function setup(code, opts, onStatus, extraHooks) {
   const events = { glucose: [], status: [], awake: [], connected: 0, disconnected: 0 }
   const hooks = {
     onGlucose: (r) => events.glucose.push(r),
-    onStatus: (t) => events.status.push(t),
+    onStatus: (t) => {
+      events.status.push(t)
+      if (onStatus) onStatus(t)
+    },
     onKeepAwake: (on) => events.awake.push(on),
     onConnected: () => events.connected++,
-    onDisconnected: () => events.disconnected++
+    onDisconnected: () => events.disconnected++,
+    ...(extraHooks || {})
   }
   mock.sensor = { sensorType: 769, code: code, serial: '' }
+  // A preset stored key comes with its bond record (as after 08 01); a test
+  // of a key without one clears mock.bond after setup.
+  mock.bond = null
+  mock.retiredMacs = []
+  if (mock.state && mock.state.keyHex) bondStoredKey()
   const client = createDexcomClient(hooks)
   const ble = instances[instances.length - 1]
-  const sensor = fakeSensor({ deliver: ble.deliver, ...opts })
+  const sensor = await fakeSensor({ deliver: ble.deliver, ...opts })
   ble.sensor = sensor
   return { client, ble, sensor, events }
+}
+
+/** A preset stored key that the watch has a bond for (as after 08 01). */
+function bondStoredKey() {
+  mock.bond = { mac: 'aa:bb:cc:dd:ee:ff', serial: '', keyHex: mock.state.keyHex, at: 1 }
 }
 
 async function advertiseAndSettle(t) {
@@ -58,13 +79,24 @@ async function advertiseAndSettle(t) {
 }
 
 // 1. First contact: pair, read, tear down, sleep to the next advert.
-let t = setup('1234', { code: '1234', egv: makeEgv({ txTime: 3000, seq: 10, age: 5, glucose: 108 }) })
+let t = await setup('1234', { code: '1234', egv: makeEgv({ txTime: 3000, seq: 10, age: 5, glucose: 108 }) })
+const traceStart = traceLines.length
 t.client.connect()
 await advertiseAndSettle(t)
+{
+  const lines = traceLines.slice(traceStart)
+  const at = (text) => lines.indexOf('dex ' + text)
+  check(
+    'pairing traffic logged in order',
+    at('tx 3535 0a00') >= 0 && at('rx 3538 160b') > at('tx 3535 0a00') && at('tx 3535 0a01') > at('rx 3538 160b') && at('tx 3535 0a02') > at('tx 3535 0a01')
+  )
+  check('auth replies logged', lines.some((l) => /^dex rx 3535 05/.test(l)))
+}
 check('first reading delivered', t.events.glucose.length === 1 && t.events.glucose[0].mgdl === 108)
 check('key stored', mock.state.keyHex === hexs(t.sensor.key))
 check('sensor bonded', t.sensor.bonded && t.sensor.signatureOk)
 check('3535 uses indications', t.ble.calls.includes('cccd 3535 0200'))
+check('coexist pairs on slot 03', t.sensor.slot === 3 && mock.state.slot === 3)
 check('3534 uses indications', t.ble.calls.includes('cccd 3534 0200') && !t.ble.calls.includes('cccd 3534 0100'))
 check('profile declares 3534 cccd', t.ble.services[Object.keys(t.ble.services)[0]]['f8083534-849e-531c-c594-30f1f86a4ea5'].length === 1)
 check('write-complete listener registered', typeof t.ble.writeComplete === 'function')
@@ -92,14 +124,19 @@ await advertiseAndSettle(t)
 check('new reading delivered', t.events.glucose.length === 2 && t.events.glucose[1].mgdl === 130)
 check('backfill stored', mock.backfilled.length === 2 && mock.backfilled[0].rawMmol > 6)
 
-// 3b. No 4E with the 3534 indication: one retry with a notification.
+// 3b. No 4E in time: no second bond request, the key stays, the miss counts;
+// the next reading resets the count.
+const pairsBefore3b = t.ble.count('pair')
 t.sensor.set({ egv: makeEgv({ txTime: 4200, seq: 14, age: 5, glucose: 133 }), ignoreEgv: 1 })
 t.client.kick()
 await until(() => t.ble.scanning)
 t.ble.advertise(ADVERT)
+// The 8 s glucose wait runs on real time here.
 await until(() => !t.client.isBusy() && !t.ble.scanning, 15000)
-check('3534 falls back to notifications', t.ble.calls.includes('cccd 3534 0100'))
-check('reading after the fallback', t.events.glucose.length === 3 && t.events.glucose[2].mgdl === 133)
+check('no 4E: no extra bond request, key kept', t.ble.count('pair') === pairsBefore3b && mock.state.keyHex.length === 32 && mock.state.noData === 1)
+t.client.kick()
+await advertiseAndSettle(t)
+check('next reading resets the miss count', t.events.glucose.length === 3 && t.events.glucose[2].mgdl === 133 && mock.state.noData === 0)
 
 // 4. kick while busy does not start a second session; park mid-scan frees the radio.
 t.client.kick()
@@ -118,7 +155,7 @@ check('park clears the plan', t.client.retryDueAt() === 0)
 // 5. Stored key the sensor no longer accepts: key dropped, quick retry, link freed.
 mock.phase = -1
 mock.state = { ...mock.state, keyHex: '00'.repeat(16) }
-t = setup('1234', { code: '1234', key: new Uint8Array(16).fill(9), bonded: true })
+t = await setup('1234', { code: '1234', key: new Uint8Array(16).fill(9), bonded: true })
 t.client.connect()
 await advertiseAndSettle(t)
 check('rejected key cleared', mock.state.keyHex === '')
@@ -129,7 +166,7 @@ t.client.stop()
 // 6. Wrong pairing code three times: pairing pauses until a new scan.
 mock.phase = -1
 mock.state = { code: '', serial: '' }
-t = setup('9999', { code: '1234', egv: makeEgv({ txTime: 100, seq: 1, age: 1, glucose: 90 }) })
+t = await setup('9999', { code: '1234', egv: makeEgv({ txTime: 100, seq: 1, age: 1, glucose: 90 }) })
 t.client.connect()
 for (let i = 0; i < 3; i++) await advertiseAndSettle(t)
 check('wrong code paused', mock.state.rejectedCode === '9999' && t.client.retryDueAt() === 0)
@@ -142,6 +179,628 @@ await advertiseAndSettle(t)
 check('new code pairs after rescan', t.events.glucose.length === 1 && mock.state.rejectedCode === '')
 t.client.stop()
 check('stop clears wanted', mock.wanted === false && !t.client.isWanted())
+
+// 7. Primary mode: the stored key from slot 03 is dropped and slot 02 is paired.
+mock.phase = -1
+mock.state = { code: '1234', serial: '', slot: 3, keyHex: '11'.repeat(16), pairGen: 2 }
+t = await setup('1234', { code: '1234', egv: makeEgv({ txTime: 100, seq: 1, age: 1, glucose: 95 }) })
+mock.sensor = { sensorType: 769, code: '1234', serial: '', mode: 'primary' }
+t.client.connect()
+await advertiseAndSettle(t)
+check('mode change pairs again on slot 02', t.sensor.slot === 2 && mock.state.slot === 2 && mock.state.keyHex === hexs(t.sensor.key))
+check('primary reading delivered', t.events.glucose.length === 1)
+t.client.stop()
+
+// 8. Primary mode with a key the sensor rejects: pause, no automatic re-pair.
+mock.phase = -1
+mock.state = { code: '1234', serial: '', slot: 2, keyHex: '00'.repeat(16), pairGen: 2 }
+t = await setup('1234', { code: '1234', key: new Uint8Array(16).fill(9), bonded: true })
+mock.sensor = { sensorType: 769, code: '1234', serial: '', mode: 'primary' }
+t.client.connect()
+await advertiseAndSettle(t)
+check('primary pauses on a rejected key', mock.state.keyRejected === '1234' && t.client.retryDueAt() === 0)
+check('primary pause told to the user', t.events.status.some((s) => /Key rejected/.test(s)))
+const pakeWrites = t.ble.calls.filter((c) => c.startsWith('write 3535 0a')).length
+await wait(600)
+check('no re-pair while paused', t.ble.calls.filter((c) => c.startsWith('write 3535 0a')).length === pakeWrites && !t.ble.scanning)
+t.client.stop()
+
+// 9. park() while the keys are being built: the maths stops at its next pause.
+mock.phase = -1
+mock.state = { code: '', serial: '' }
+let parkClient = null
+t = await setup('1234', { code: '1234' }, (text) => {
+  if (text === 'Preparing keys…' && parkClient) parkClient.park()
+})
+parkClient = t.client
+const scansBeforeKeys = t.ble.count('startScan')
+t.client.connect()
+await until(() => t.events.status.includes('Preparing keys…'))
+await wait(500)
+check('park during key building stops the session', !t.client.isBusy())
+check('no scan after park during key building', t.ble.count('startScan') === scansBeforeKeys)
+t.client.stop()
+
+// 10. CCCDs: 3538 confirmed before 3535; 3534 after auth; 3536 only for backfill.
+mock.phase = -1
+mock.state = { code: '', serial: '' }
+t = await setup('1234', { code: '1234', egv: makeEgv({ txTime: 3000, seq: 10, age: 5, glucose: 101 }) })
+t.client.connect()
+await advertiseAndSettle(t)
+{
+  const order = t.ble.calls.filter((c) => c.startsWith('cccd '))
+  const i38 = order.indexOf('cccd 3538 0100')
+  const i35 = order.indexOf('cccd 3535 0200')
+  const i34 = order.indexOf('cccd 3534 0200')
+  check('cccd order 3538, 3535, 3534', i38 === 0 && i35 === 1 && i34 > i35)
+  check('3534 turned on after auth', t.ble.calls.indexOf('cccd 3534 0200') > t.ble.calls.findIndex((c) => c.startsWith('write 3535 04')))
+  check('no 3536 without a backfill', !order.includes('cccd 3536 0100'))
+  check('keys used once', mock.state.pendingKeys === null)
+}
+
+// 11. bond 1 but 3534 refused (link not encrypted yet): one mstPair, 3534
+// again, glucose on the same connection; the key stays.
+t.ble.cccdStatus['3534 0200'] = [15, 0]
+const pairsBefore = t.ble.count('pair')
+t.sensor.set({ egv: makeEgv({ txTime: 3300, seq: 11, age: 5, glucose: 104 }) })
+{
+  const from = traceLines.length
+  t.client.kick()
+  await advertiseAndSettle(t)
+  const tail = traceLines.slice(from)
+  check('bond 1, 3534 refused: one mstPair', t.ble.count('pair') === pairsBefore + 1 && tail.includes('dex mstPair true (3534 refused)'))
+  check('3534 retried, glucose read, key kept', t.events.glucose.length === 2 && mock.state.keyHex.length === 32 && mock.state.noData === 0)
+}
+t.client.stop()
+
+// 12. Key stages persist and holdMaths parks the maths before connecting.
+mock.phase = -1
+mock.state = { code: '', serial: '' }
+t = await setup('1234', { code: '1234' })
+t.client.holdMaths(true)
+t.client.connect()
+await until(() => t.events.status.includes('Preparing keys…'))
+await wait(400)
+const heldStages = t.events.status.filter((s) => /^Preparing keys \d/.test(s)).length
+await wait(400)
+check('held maths makes no progress', t.events.status.filter((s) => /^Preparing keys \d/.test(s)).length === heldStages && !t.ble.scanning)
+check('screen kept on while preparing keys', t.events.awake[t.events.awake.length - 1] === true)
+t.client.holdMaths(false)
+await until(() => t.ble.scanning)
+check('keys stored for a restart', mock.state.pendingKeys && mock.state.pendingKeys.r2.length === 320)
+const storedKeys = mock.state.pendingKeys
+t.client.stop()
+t = await setup('1234', { code: '1234', egv: makeEgv({ txTime: 100, seq: 1, age: 1, glucose: 99 }) })
+t.client.connect()
+await until(() => t.ble.scanning)
+check('restart reuses stored keys at once', t.events.status.filter((s) => /^Preparing keys \d/.test(s)).length === 0)
+t.ble.advertise(ADVERT)
+await until(() => !t.client.isBusy() && !t.ble.scanning)
+check('stored keys pair', t.events.glucose.length === 1 && mock.state.pendingKeys === null && storedKeys.r1.length === 320)
+t.client.stop()
+
+// 13. Linked maths runs at full speed; a sensor that hangs up ends the session.
+mock.phase = -1
+mock.state = { code: '', serial: '' }
+{
+  let linkedSlice = 0
+  let dropBle = null
+  t = await setup('1234', { code: '1234' }, (text) => {
+    if (text === 'Pairing…' && dropBle) {
+      linkedSlice = pauseSlice()
+      setTimeout(() => dropBle.dropLink(), 0)
+    }
+  })
+  dropBle = t.ble
+  t.client.connect()
+  await until(() => t.ble.scanning)
+  check('prep maths uses short slices', pauseSlice() === 50)
+  const traceFrom = traceLines.length
+  t.ble.advertise(ADVERT)
+  await until(() => !t.client.isBusy() && !t.ble.scanning)
+  const tail = traceLines.slice(traceFrom)
+  check('linked maths uses long slices', linkedSlice === 1000)
+  check('key building logs its pauses', traceLines.some((l) => /^dex keys \d+ ms \(pauses \d+, \d+ ms\)$/.test(l)))
+  check('link down logged with its age', tail.some((l) => /^dex link down \+\d+s$/.test(l)))
+  check('dropped link ends the session', tail.includes('dex link lost') && !tail.includes('dex key stored'))
+  t.client.stop()
+}
+
+// 14. Phone help: keys, signing nonce, round 3 and the key from the phone.
+mock.phase = -1
+mock.state = { code: '', serial: '' }
+{
+  const asked = []
+  t = await setup('1234', { code: '1234', egv: makeEgv({ txTime: 3000, seq: 10, age: 5, glucose: 111 }) }, null, {
+    onAssist: (method, params) => {
+      asked.push(method)
+      return handleAssist(method, params)
+    }
+  })
+  const from = traceLines.length
+  t.client.connect()
+  await advertiseAndSettle(t)
+  const tail = traceLines.slice(from)
+  check('keys from the phone', asked.includes('DEX_KEYS') && tail.some((l) => /^dex keys phone \d+ ms$/.test(l)) && !t.events.status.some((s) => /^Preparing keys \d/.test(s)))
+  check('round 3 and key from the phone', asked.includes('DEX_SOLVE') && tail.some((l) => /^dex solve phone \d+ ms$/.test(l)) && t.events.glucose.length === 1)
+  check('signing nonce from the phone, kept for reuse', asked.includes('DEX_SIGN') && tail.some((l) => /^dex sign prepared /.test(l)) && !!mock.state.signNonce)
+  check('phone pairing bonds the sensor', t.sensor.bonded && t.sensor.signatureOk && mock.state.keyHex === hexs(t.sensor.key))
+  t.client.stop()
+}
+
+// 15. Phone not reachable: a pairing does not even scan; the user is told.
+// Once the phone answers, the next try pairs.
+mock.phase = -1
+mock.state = { code: '', serial: '' }
+{
+  let phoneUp = false
+  const askedDown = []
+  t = await setup('1234', { code: '1234', egv: makeEgv({ txTime: 3000, seq: 10, age: 5, glucose: 112 }) }, null, {
+    onAssist: async (method, params) => {
+      if (!phoneUp) askedDown.push(method)
+      if (!phoneUp) throw new Error('shake timeout')
+      return handleAssist(method, params)
+    }
+  })
+  t.client.connect()
+  await until(() => t.events.status.includes('Open the Zepp app on the phone to pair'))
+  await wait(200)
+  check('phone down: no scan, no connection', t.ble.count('startScan') === 0 && t.ble.count('connect') === 0 && !t.client.isBusy())
+  check('phone down: no keys built or asked for', !t.events.status.some((x) => x.indexOf('Preparing keys') === 0) && !askedDown.includes('DEX_KEYS'))
+  phoneUp = true
+  // The retry runs 30 s later (0.6 s in the test clock).
+  await until(() => t.ble.scanning, 5000)
+  t.ble.advertise(ADVERT)
+  await until(() => !t.client.isBusy() && !t.ble.scanning)
+  check('phone back: the next try pairs', t.events.glucose.length === 1 && mock.state.keyHex.length === 32)
+  t.client.stop()
+}
+
+// 15b. Phone answered before the scan but is silent by the time the sensor
+// is found: that advert is skipped.
+mock.phase = -1
+mock.state = { code: '', serial: '' }
+{
+  let phoneUp = true
+  t = await setup('1234', { code: '1234', egv: makeEgv({ txTime: 3000, seq: 10, age: 5, glucose: 112 }) }, null, {
+    onAssist: async (method, params) => {
+      if (!phoneUp) throw new Error('shake timeout')
+      return handleAssist(method, params)
+    }
+  })
+  t.client.connect()
+  await until(() => t.ble.scanning)
+  phoneUp = false
+  const realNow = Date.now
+  Date.now = () => realNow() + 31000
+  const from = traceLines.length
+  try {
+    t.ble.advertise(ADVERT)
+    await until(() => !t.client.isBusy() && !t.ble.scanning)
+  } finally {
+    Date.now = realNow
+  }
+  check('silent phone at found: advert skipped, no connection', t.ble.count('connect') === 0 && traceLines.slice(from).some((l) => /^dex phone silent \d+s, advert skipped$/.test(l)))
+  t.client.stop()
+}
+
+// 15c. A stored key needs no phone: reconnect runs with the phone down.
+mock.phase = -1
+{
+  const key = new Uint8Array(16).fill(5)
+  mock.state = { code: '1234', serial: '', slot: 3, keyHex: hexs(key), owned: true, pairGen: 2 }
+  t = await setup('1234', { code: '1234', key, bonded: true, egv: makeEgv({ txTime: 3000, seq: 10, age: 5, glucose: 114 }) }, null, {
+    onAssist: async () => {
+      throw new Error('shake timeout')
+    }
+  })
+  t.client.connect()
+  await advertiseAndSettle(t)
+  check('stored key reconnects with the phone down', t.events.glucose.length === 1 && t.events.glucose[0].mgdl === 114)
+  t.client.stop()
+}
+
+// 16. Stored key, sensor not bonded and not owned: still no certificates on
+// a reconnect (the sensor refuses them after a stored-key login), so no
+// signing nonce either.
+mock.phase = -1
+{
+  const key = new Uint8Array(16).fill(6)
+  mock.state = { code: '1234', serial: '', slot: 3, keyHex: hexs(key), pairGen: 2 }
+  t = await setup('1234', { code: '1234', key, bonded: false, egv: makeEgv({ txTime: 3000, seq: 10, age: 5, glucose: 113 }) })
+  const from = traceLines.length
+  t.client.connect()
+  await advertiseAndSettle(t)
+  const tail = traceLines.slice(from)
+  check('no signing nonce for a reconnect', !tail.some((l) => /^dex sign nonce/.test(l)))
+  check('no certificates on a reconnect', !t.ble.calls.some((c) => c.startsWith('write 3535 0b')) && t.events.glucose.length === 1)
+  t.client.stop()
+}
+
+// 17. Real ONE+ after pairing: bond 2 on every reconnect. Login, one mstPair
+// (encrypts the link with the stored bond), then glucose. No certificates,
+// no 07, no J-PAKE, no signing nonce.
+mock.phase = -1
+mock.state = { code: '', serial: '' }
+{
+  t = await setup('1234', { code: '1234', needBondFirst: true, egv: makeEgv({ txTime: 3000, seq: 10, age: 5, glucose: 96 }) })
+  const pairFrom = t.ble.calls.length
+  const pairTrace = traceLines.length
+  t.client.connect()
+  await advertiseAndSettle(t)
+  const pairing = t.ble.calls.slice(pairFrom)
+  check('first pairing: one mstPair, before 07 (19:45)', pairing.filter((c) => c === 'pair').length === 1 && pairing.indexOf('pair') >= 0 && pairing.indexOf('pair') < pairing.indexOf('write 3535 07') && !t.sensor.lateBond)
+  check('first pairing bonds and reads', t.sensor.bonded && mock.state.owned === true && t.events.glucose.length === 1 && mock.state.pairGen === 2)
+  check('bond saved with the key', mock.bond && mock.bond.keyHex === mock.state.keyHex && mock.bond.mac.toUpperCase() === 'AA:BB:CC:DD:EE:FF' && traceLines.slice(pairTrace).includes('dex bond saved'))
+  const keyAfterPairing = mock.state.keyHex
+  t.sensor.set({ bondByte: 2, egvNeedsBond: true, egv: makeEgv({ txTime: 3300, seq: 11, age: 5, glucose: 97 }) })
+  const callsFrom = t.ble.calls.length
+  const from = traceLines.length
+  t.client.kick()
+  await advertiseAndSettle(t)
+  const calls = t.ble.calls.slice(callsFrom)
+  const tail = traceLines.slice(from)
+  const login = calls.findIndex((c) => c.startsWith('write 3535 04'))
+  check('reconnect: one mstPair after login, before 3534', calls.filter((c) => c === 'pair').length === 1 && calls.indexOf('pair') > login && calls.indexOf('cccd 3534 0200') > calls.indexOf('pair'))
+  check('reconnect: no certificates, no 07', !calls.some((c) => c.startsWith('write 3535 0b') || c === 'write 3535 07'))
+  check('reconnect reads glucose with the stored key', mock.state.keyHex === keyAfterPairing && t.events.glucose.length === 2)
+  check('reconnect logged', tail.includes('dex mstPair true (reconnect)'))
+  check('no J-PAKE and no signing nonce on reconnect', !tail.some((l) => /^dex tx 3535 0a/.test(l) || /^dex sign nonce/.test(l)))
+  t.client.stop()
+}
+
+// 18. Accepted logins without glucose keep the key; from the third the user
+// is told to accept the popup. No J-PAKE.
+mock.phase = -1
+{
+  const key = new Uint8Array(16).fill(8)
+  mock.state = { code: '1234', serial: '', slot: 3, keyHex: hexs(key), owned: true, pairGen: 2 }
+  t = await setup('1234', { code: '1234', key, bonded: false, bondByte: 2, egv: makeEgv({ txTime: 3000, seq: 10, age: 5, glucose: 99 }) })
+  t.ble.cccdStatus['3534 0200'] = 5
+  const from = traceLines.length
+  t.client.connect()
+  await advertiseAndSettle(t)
+  t.client.kick()
+  await advertiseAndSettle(t)
+  t.client.kick()
+  await advertiseAndSettle(t)
+  check('three misses keep the key', mock.state.keyHex === hexs(key) && mock.state.noData === 3)
+  check('no J-PAKE after misses', !traceLines.slice(from).some((l) => /^dex tx 3535 0a/.test(l)))
+  check('popup hint after three misses', t.events.status.some((x) => x.indexOf('Accept the pairing request on the watch when it appears') === 0))
+  t.client.stop()
+}
+
+// 18b. bond 2 reconnect: mstPair, alert, and 3534 retried until the bond
+// (popup accepted) lets it through; glucose in the same connection.
+mock.phase = -1
+{
+  const key = new Uint8Array(16).fill(12)
+  mock.state = { code: '1234', serial: '', slot: 3, keyHex: hexs(key), owned: true, pairGen: 2 }
+  let attention = 0
+  t = await setup('1234', { code: '1234', key, bonded: false, bondByte: 2, egv: makeEgv({ txTime: 3000, seq: 10, age: 5, glucose: 103 }) }, null, {
+    onAttention: () => attention++
+  })
+  t.ble.cccdStatus['3534 0200'] = [15, 15, 0]
+  t.client.connect()
+  await advertiseAndSettle(t)
+  check('reconnect bond 2: one mstPair and an alert', t.ble.count('pair') === 1 && attention === 1)
+  check('3534 retried until it is confirmed, glucose read', t.ble.count('cccd 3534 0200') === 3 && t.events.glucose.length === 1)
+  t.client.stop()
+}
+
+// 19. A key from an older build is dropped once; the watch pairs again.
+mock.phase = -1
+{
+  const key = new Uint8Array(16).fill(9)
+  mock.state = { code: '1234', serial: '', slot: 3, keyHex: hexs(key), owned: true }
+  t = await setup('1234', { code: '1234', key, bonded: false, egv: makeEgv({ txTime: 3000, seq: 10, age: 5, glucose: 100 }) })
+  const from = traceLines.length
+  t.client.connect()
+  await advertiseAndSettle(t)
+  const tail = traceLines.slice(from)
+  check('old key dropped', tail.includes('dex key dropped: old gen'))
+  check('pairs again with the current generation', tail.includes('dex tx 3535 0a00') && mock.state.pairGen === 2 && mock.state.keyHex !== hexs(key))
+  t.client.stop()
+}
+
+// 20. The sensor hangs up while a pairing waits for 08 01: nothing more is
+// written on the dead link, and the new key is kept.
+mock.phase = -1
+mock.state = { code: '', serial: '' }
+{
+  let dropBle = null
+  t = await setup('1234', { code: '1234', noBondReply: true, egv: makeEgv({ txTime: 3000, seq: 10, age: 5, glucose: 101 }) }, null, {
+    onAttention: () => setTimeout(() => dropBle.dropLink(), 0)
+  })
+  dropBle = t.ble
+  t.client.connect()
+  await until(() => t.ble.scanning)
+  t.ble.advertise(ADVERT)
+  await until(() => !t.client.isBusy() && !t.ble.scanning, 20000)
+  const calls = t.ble.calls.slice(t.ble.calls.indexOf('drop'))
+  check('nothing written after the link dropped', t.ble.calls.includes('drop') && !calls.some((c) => c.startsWith('cccd ') || c === 'pair' || c.startsWith('write ')))
+  check('key from the pairing kept', mock.state.keyHex.length === 32)
+  t.client.stop()
+}
+
+// 21. The link drops while the GATT profile is prepared: the session ends at
+// once with link lost instead of waiting for the GATT timeout.
+mock.phase = -1
+{
+  const key = new Uint8Array(16).fill(11)
+  mock.state = { code: '1234', serial: '', slot: 3, keyHex: hexs(key), owned: true, pairGen: 2 }
+  t = await setup('1234', { code: '1234', key, bonded: true, egv: makeEgv({ txTime: 3000, seq: 10, age: 5, glucose: 102 }) })
+  t.ble.profileHook = () => setTimeout(() => t.ble.dropLink(), 0)
+  const from = traceLines.length
+  t.client.connect()
+  await advertiseAndSettle(t)
+  const tail = traceLines.slice(from)
+  check('link down during profile: link lost, no GATT timeout', tail.includes('dex link lost') && !tail.includes('dex GATT timeout'))
+  t.ble.profileHook = null
+  t.client.kick()
+  await advertiseAndSettle(t)
+  check('next connection reads', t.events.glucose.length === 1)
+  t.client.stop()
+}
+
+// 22. Certificates refused during a pairing: the new key is not stored (the
+// sensor would refuse it next time), and the next connection pairs again
+// with fresh keys from the phone.
+mock.phase = -1
+mock.state = { code: '', serial: '' }
+{
+  const asked = []
+  t = await setup('1234', { code: '1234', refuseCert: 1, egv: makeEgv({ txTime: 3000, seq: 10, age: 5, glucose: 105 }) }, null, {
+    onAssist: (method, params) => {
+      asked.push(method)
+      return handleAssist(method, params)
+    }
+  })
+  const from = traceLines.length
+  t.client.connect()
+  await advertiseAndSettle(t)
+  const tail = traceLines.slice(from)
+  check('refused certificates: key accepted but not stored', tail.includes('dex key accepted, not yet owned') && mock.state.keyHex === '' && !tail.includes('dex key stored'))
+  check('pairing keys and round 3 came from the phone', asked.includes('DEX_KEYS') && asked.includes('DEX_SOLVE') && !t.events.status.some((x) => /^Preparing keys \d/.test(x)))
+  t.sensor.set({ refuseCert: null })
+  const keysAsked = asked.filter((m) => m === 'DEX_KEYS').length
+  const from2 = traceLines.length
+  t.client.kick()
+  await advertiseAndSettle(t)
+  check('next connection pairs again with fresh phone keys', asked.filter((m) => m === 'DEX_KEYS').length === keysAsked + 1 && traceLines.slice(from2).includes('dex tx 3535 0a00'))
+  check('clean certificates store the key', mock.state.keyHex.length === 32 && mock.state.owned === true && t.events.glucose.length === 1)
+  t.client.stop()
+}
+
+// 23. A Primary key pause is lifted by clearDexcomPauses (Connect / Sync).
+mock.phase = -1
+{
+  mock.state = { code: '1234', serial: '', slot: 2, keyHex: '', keyRejected: '1234' }
+  mock.sensor = { sensorType: 769, code: '1234', serial: '', mode: 'primary' }
+  t = await setup('1234', { code: '1234', egv: makeEgv({ txTime: 3000, seq: 10, age: 5, glucose: 106 }) })
+  mock.sensor = { ...mock.sensor, mode: 'primary' }
+  t.client.connect()
+  await wait(200)
+  check('Primary key pause holds', t.ble.count('startScan') === 0)
+  clearDexcomPauses()
+  t.client.kick()
+  await until(() => t.ble.scanning)
+  check('cleared pause lets the watch scan again', mock.state.keyRejected === '')
+  t.client.stop()
+}
+
+// 24. A popup after the mstPair (19:45 order) that the user accepts; the
+// bond needs 2.5 s. No second mstPair (at 23:55 one cancelled the bond);
+// 08 01 arrives and glucose follows.
+mock.phase = -1
+mock.state = { code: '', serial: '' }
+{
+  t = await setup('1234', { code: '1234', needBondFirst: true, bondDelay: 2500, egv: makeEgv({ txTime: 3000, seq: 10, age: 5, glucose: 107 }) })
+  let popups = 0
+  t.ble.onPair = () => {
+    if (popups++) return
+    setTimeout(() => t.client.uiPaused(true), 20)
+    setTimeout(() => t.client.uiPaused(false), 320)
+  }
+  const callsFrom = t.ble.calls.length
+  const from = traceLines.length
+  t.client.connect()
+  await until(() => t.ble.scanning)
+  t.ble.advertise(ADVERT)
+  await until(() => !t.client.isBusy() && !t.ble.scanning, 25000)
+  const calls = t.ble.calls.slice(callsFrom)
+  const tail = traceLines.slice(from)
+  check('popup accepted: one mstPair, before 07', calls.filter((c) => c === 'pair').length === 1 && calls.indexOf('pair') < calls.indexOf('write 3535 07') && !t.sensor.lateBond)
+  check('popup logged, then 08 01 and glucose', tail.some((l) => /^dex popup shown/.test(l)) && tail.includes('dex bond reply 0801') && t.events.glucose.length === 1)
+  t.client.stop()
+}
+
+// 25. bond 2 reconnect with a popup: nothing is written while it is open.
+mock.phase = -1
+{
+  const key = new Uint8Array(16).fill(13)
+  mock.state = { code: '1234', serial: '', slot: 3, keyHex: hexs(key), owned: true, pairGen: 2 }
+  t = await setup('1234', { code: '1234', key, bonded: false, bondByte: 2, egv: makeEgv({ txTime: 3000, seq: 10, age: 5, glucose: 108 }) })
+  let openAt = -1
+  let closeAt = -1
+  t.ble.onPair = () => {
+    setTimeout(() => {
+      openAt = t.ble.calls.length
+      t.client.uiPaused(true)
+    }, 20)
+    setTimeout(() => {
+      closeAt = t.ble.calls.length
+      t.client.uiPaused(false)
+    }, 400)
+  }
+  const from = traceLines.length
+  t.client.connect()
+  await advertiseAndSettle(t)
+  const during = t.ble.calls.slice(openAt, closeAt)
+  check('reconnect popup: no writes while it is open', openAt >= 0 && closeAt >= openAt && !during.some((c) => c.startsWith('cccd ') || c.startsWith('write ') || c === 'pair'))
+  check('reconnect popup: glucose after it closed', traceLines.slice(from).includes('dex popup closed') && t.events.glucose.length === 1)
+  t.client.stop()
+}
+
+// 26. The 11:22 trap: a key stored at 0D 00 whose bond step failed. It is
+// not used for a reconnect (bond 2 + mstPair without 07 never bonds); the
+// watch pairs again in the 19:45 order and saves the bond.
+mock.phase = -1
+{
+  const key = new Uint8Array(16).fill(14)
+  mock.state = { code: '1234', serial: '', slot: 3, keyHex: hexs(key), owned: true, pairGen: 2 }
+  t = await setup('1234', { code: '1234', needBondFirst: true, egv: makeEgv({ txTime: 3000, seq: 10, age: 5, glucose: 109 }) })
+  mock.bond = null
+  const from = traceLines.length
+  t.client.connect()
+  await advertiseAndSettle(t)
+  const tail = traceLines.slice(from)
+  check('unbonded key dropped', tail.includes('dex key dropped: no bond yet') && !t.ble.calls.some((c) => c.startsWith('write 3535 02') && c.includes(hexs(key))))
+  check('paired again, bonded, glucose', tail.includes('dex tx 3535 0a00') && tail.includes('dex bond reply 0801') && t.events.glucose.length === 1)
+  check('new key and its bond saved', mock.state.keyHex !== hexs(key) && mock.bond && mock.bond.keyHex === mock.state.keyHex)
+  t.client.stop()
+}
+
+// 27. A bond record without its key: no J-PAKE on a broadcast (it would make
+// the sensor drop the bond, 19:52 → 19:56). Connect (releaseWatchBond) pairs.
+mock.phase = -1
+{
+  mock.state = { code: '1234', serial: '', slot: 3, keyHex: '', pairGen: 2 }
+  t = await setup('1234', { code: '1234', needBondFirst: true, egv: makeEgv({ txTime: 3000, seq: 10, age: 5, glucose: 110 }) })
+  mock.bond = { mac: 'aa:bb:cc:dd:ee:ff', serial: '', keyHex: '22'.repeat(16), at: 1 }
+  t.client.connect()
+  await wait(200)
+  check('rebond: no scan, told to the user', t.ble.count('startScan') === 0 && t.events.status.some((x) => /break the Bluetooth bond/.test(x)))
+  releaseWatchBond()
+  t.client.connect()
+  await advertiseAndSettle(t)
+  check('after Connect: pairs and bonds', t.events.glucose.length === 1 && mock.bond && mock.bond.keyHex === mock.state.keyHex)
+  t.client.stop()
+}
+
+// 28. An empty serial in the scan keeps the key (and its bond).
+mock.phase = -1
+{
+  const key = new Uint8Array(16).fill(15)
+  mock.state = { code: '1234', serial: 'ABC123', slot: 3, keyHex: hexs(key), owned: true, pairGen: 2 }
+  t = await setup('1234', { code: '1234', key, bonded: true, egv: makeEgv({ txTime: 3000, seq: 10, age: 5, glucose: 111 }) })
+  mock.bond = { mac: 'aa:bb:cc:dd:ee:ff', serial: 'abc123', keyHex: hexs(key), at: 1 }
+  const from = traceLines.length
+  t.client.connect()
+  await advertiseAndSettle(t)
+  const tail = traceLines.slice(from)
+  check('empty serial keeps the key', mock.state.keyHex === hexs(key) && !tail.some((l) => /key dropped/.test(l)))
+  check('reconnect with it reads glucose', !tail.includes('dex tx 3535 0a00') && t.events.glucose.length === 1)
+  t.client.stop()
+}
+
+// 29. New sensor, no serial in either scan: the old sensor's bond record
+// (other code) does not apply. No rebond pause; it pairs and saves a record
+// with the new code.
+mock.phase = -1
+{
+  mock.state = { code: '1234', serial: '', slot: 3, keyHex: '', pairGen: 2 }
+  t = await setup('1234', { code: '1234', needBondFirst: true, egv: makeEgv({ txTime: 3000, seq: 10, age: 5, glucose: 112 }) })
+  mock.bond = { mac: '11:22:33:44:55:66', serial: '', code: '5678', keyHex: '33'.repeat(16), at: 1 }
+  t.client.connect()
+  await advertiseAndSettle(t)
+  check('new sensor: no rebond pause', !t.events.status.some((x) => /break the Bluetooth bond/.test(x)))
+  check('new sensor pairs, record has the new code', t.events.glucose.length === 1 && mock.bond.code === '1234' && mock.bond.keyHex === mock.state.keyHex)
+  t.client.stop()
+}
+
+// 30. The old sensor still advertises after the change: its address is
+// retired and skipped; the new sensor is paired.
+mock.phase = -1
+{
+  mock.state = { code: '1234', serial: '', slot: 3, keyHex: '', pairGen: 2 }
+  t = await setup('1234', { code: '1234', needBondFirst: true, egv: makeEgv({ txTime: 3000, seq: 10, age: 5, glucose: 113 }) })
+  mock.retiredMacs = ['11:22:33:44:55:66']
+  const from = traceLines.length
+  t.client.connect()
+  await until(() => t.ble.scanning)
+  t.ble.advertise({ dev_addr: '112233445566', dev_name: 'DX02OL' })
+  await wait(50)
+  check('old sensor not connected', t.ble.count('connect') === 0 && t.ble.scanning)
+  t.ble.advertise(ADVERT)
+  await until(() => !t.client.isBusy() && !t.ble.scanning)
+  const tail = traceLines.slice(from)
+  check('old sensor ignored, logged once', tail.filter((l) => /^dex old sensor ignored/.test(l)).length === 1)
+  check('new sensor paired', t.events.glucose.length === 1 && mock.state.mac.toLowerCase() === 'aa:bb:cc:dd:ee:ff')
+  t.client.stop()
+}
+
+// 31. The page closes during a session and the next page adopts the held
+// client (the Libre path): the dead session is restarted at once, the
+// minute tick rebuilt, and the next advert reads glucose.
+mock.phase = -1
+{
+  const key = new Uint8Array(16).fill(16)
+  mock.state = { code: '1234', serial: '', slot: 3, keyHex: hexs(key), owned: true, pairGen: 2 }
+  t = await setup('1234', { code: '1234', key, bonded: true, egv: makeEgv({ txTime: 3000, seq: 10, age: 5, glucose: 115 }) })
+  let profiles = 0
+  t.ble.profileHook = () => profiles++
+  const from = traceLines.length
+  t.client.connect()
+  await until(() => t.ble.scanning)
+  t.ble.advertise(ADVERT)
+  await until(() => profiles === 1)
+  t.client.detach()
+  Time.cb = null
+  const scans = t.ble.count('startScan')
+  t.ble.profileHook = null
+  const acted = t.client.rearmWatchdog()
+  const tail = traceLines.slice(from)
+  check('page close mid-session logged', tail.includes('dex page closed during session'))
+  check('held dead session restarted at once', acted && tail.includes('dex held session cut by page close, restarting'))
+  check('minute tick rebuilt', typeof Time.cb === 'function')
+  await until(() => t.ble.scanning && t.ble.count('startScan') === scans + 1)
+  t.ble.advertise(ADVERT)
+  await until(() => !t.client.isBusy() && !t.ble.scanning)
+  check('next advert reads glucose', t.events.glucose.length === 1)
+
+  // 32. The page closes while idle: the sleep timer is re-armed for the
+  // same time, no extra scan.
+  const due = t.client.retryDueAt()
+  const scans2 = t.ble.count('startScan')
+  const from2 = traceLines.length
+  t.client.detach()
+  Time.cb = null
+  const acted2 = t.client.rearmWatchdog()
+  await wait(100)
+  check('idle re-adopt: timer re-armed, nothing started', !acted2 && traceLines.slice(from2).includes('dex held timer rearmed') && t.ble.count('startScan') === scans2)
+  check('idle re-adopt keeps the plan and the tick', Math.abs(t.client.retryDueAt() - due) < 50 && typeof Time.cb === 'function')
+  t.client.stop()
+}
+
+// 33. A session stuck after connecting (no page close): the minute tick
+// restarts it after LINKED_MAX_MS.
+mock.phase = -1
+{
+  const key = new Uint8Array(16).fill(17)
+  mock.state = { code: '1234', serial: '', slot: 3, keyHex: hexs(key), owned: true, pairGen: 2 }
+  t = await setup('1234', { code: '1234', key, bonded: true, egv: makeEgv({ txTime: 3000, seq: 10, age: 5, glucose: 116 }) })
+  let profiles = 0
+  t.ble.profileHook = () => profiles++
+  const from = traceLines.length
+  t.client.connect()
+  await until(() => t.ble.scanning)
+  t.ble.advertise(ADVERT)
+  await until(() => profiles === 1)
+  const realNow = Date.now
+  const scans = t.ble.count('startScan')
+  Date.now = () => realNow() + 200000
+  try {
+    Time.cb()
+  } finally {
+    Date.now = realNow
+  }
+  const tail = traceLines.slice(from)
+  check('stuck after connect logged', tail.includes('dex session stuck after connect'))
+  check('stuck session torn down, new scan', t.ble.calls.includes('disconnect') && t.ble.count('startScan') === scans + 1)
+  t.ble.profileHook = null
+  t.client.stop()
+}
 
 function joinRecords(parts) {
   const out = new Uint8Array(parts.reduce((a, p) => a + p.length, 0))

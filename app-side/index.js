@@ -1,6 +1,7 @@
 import { BaseSideService } from '@zeppos/zml/base-side'
 import { settingsLib } from '@zeppos/zml/base-side'
 import { asScanText, looksLikeScan, scanFingerprintFromText } from '../shared/sensor-config'
+import { handleAssist, isAssistMethod } from '../shared/dexcom/assist.js'
 
 const STORE_CHUNK = 800
 /** Settings keys left over from the removed Wi-Fi fetch. */
@@ -80,6 +81,12 @@ AppSideService(
       })
     },
     onRequest(req, res) {
+      if (req && isAssistMethod(req.method)) {
+        // Dexcom pairing maths the watch is too slow for. Always replies;
+        // a failure comes back as { error }.
+        handleAssist(req.method, req.params).then((reply) => res(null, reply))
+        return
+      }
       if (req.method === 'PUT_LOG') {
         const p = (req && req.params) || {}
         const part = Number(p.part) || 0

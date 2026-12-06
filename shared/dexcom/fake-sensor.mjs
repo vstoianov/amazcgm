@@ -3,9 +3,28 @@
  * side of J-PAKE with the party id "server", checks our proofs as "client",
  * checks the challenge MACs and the ECDSA signature, and serves EGV and
  * backfill. Replies go to opts.deliver(id, bytes), or to s.queues.
+ * The curve maths is async, so writes are handled in order on one promise
+ * chain; s.idle() resolves once every write so far is handled.
+ *
+ * Pairings are kept per slot (last byte of the 02 request). opts.key and
+ * opts.bonded preset slot opts.keySlot, or every slot when it is not given.
+ * opts.finish is the reply to 06 19: '00' (default, then 07 / 08 01) or '01'.
+ * opts.egvNeedsBond serves 4E only after a bond request since the last login.
+ * opts.refuseCert = N answers certificate N with 0b0f; opts.refuse07 answers
+ * 07 with 07 0f.
+ * opts.bondDelay / opts.secondBondAborts model a bond that takes time and is
+ * cancelled by a second request.
+ * opts.bondAfter07 sends 08 01 only when the OS bond is asked for after 07.
+ * opts.needBondFirst is the live ONE+ (19:45 vs 11:22): 08 01 only when the
+ * OS bond was asked for before 07; a request after 07 00 never bonds
+ * (s.lateBond). opts.staleBond: with the bond asked for before 07, 07 gets
+ * no reply (the watch encrypts with a key the sensor dropped).
+ * opts.bondByte forces the bond byte of 05 (a real ONE+ says 2 even after
+ * bonding); opts.noBondReply leaves out 08 01; opts.ignoreEgv drops that many
+ * 4E requests.
  */
 
-import { fromBytes, modInverse, mod, multiplyAdd, multiplyGenerator, order, generator } from './p256.js'
+import { equal, fromBytes, isZero, multiplyAdd, multiplyGenerator, scalar, generator } from './p256.js'
 import { sha256 } from './sha256.js'
 import {
   PARTY_CLIENT,
@@ -62,17 +81,18 @@ export function makeRecord(txTime, glucose) {
 }
 
 /** ECDSA verify with our own curve code, so the test needs no DER. */
-function ecdsaVerify(pub, message, sig) {
-  const N = order()
+async function ecdsaVerify(pub, message, sig) {
+  const Fn = scalar()
   const r = fromBytes(sig.subarray(0, 32))
   const s = fromBytes(sig.subarray(32, 64))
-  const z = mod(fromBytes(sha256(message)), N)
-  const w = modInverse(s, N)
-  const R = multiplyAdd(generator(), mod(z * w, N), pub, mod(r * w, N))
-  return !!R && mod(R.x, N) === r
+  if (isZero(r) || isZero(s) || !equal(Fn.reduce(r), r) || !equal(Fn.reduce(s), s)) return false
+  const z = Fn.reduce(fromBytes(sha256(message)))
+  const w = Fn.inv(s)
+  const R = await multiplyAdd(generator(), Fn.mul(z, w), pub, Fn.mul(r, w))
+  return !!R && equal(Fn.reduce(R.x), r)
 }
 
-export function fakeSensor(opts) {
+export async function fakeSensor(opts) {
   const o = {
     code: '1234',
     key: null,
@@ -83,13 +103,23 @@ export function fakeSensor(opts) {
     egv: null,
     ignoreEgv: 0,
     backfill: [],
+    keySlot: null,
+    finish: '00',
     ...opts
   }
-  const appPub = multiplyGenerator(fromBytes(appPrivateKey()))
-  const sa = keyPair()
-  const sb = keyPair()
-  const sR1 = round12(sa, PARTY_SENSOR)
-  const sR2 = round12(sb, PARTY_SENSOR)
+  // slot -> { key, bonded }; 'any' is the preset when no keySlot is given.
+  const slots = {}
+  if (o.keySlot != null) slots[o.keySlot] = { key: o.key, bonded: o.bonded }
+  else slots.any = { key: o.key, bonded: o.bonded }
+  let slot = o.keySlot != null ? o.keySlot : 2
+  let pendingKey = null
+  const entry = (n) => slots[n] || slots.any || (slots[n] = { key: null, bonded: false })
+  const appPub = await multiplyGenerator(fromBytes(appPrivateKey()))
+  const sa = await keyPair()
+  const sb = await keyPair()
+  const sR1 = await round12(sa, PARTY_SENSOR)
+  const sR2 = await round12(sb, PARTY_SENSOR)
+  let chain = Promise.resolve()
   const queues = { '3534': [], '3535': [], '3536': [], '3538': [] }
   let phase = -1
   let inbound = []
@@ -98,6 +128,12 @@ export function fakeSensor(opts) {
   let w2 = null
   let challenge = null
   let popChallenge = null
+  let waiting07 = false
+  // needBondFirst: 07 came without an earlier bond request; only late ones follow.
+  let lateOnly = false
+  let pendingBond = null
+  // egvNeedsBond: 4E only after a bond request in this connection (login).
+  let linkBonded = false
   const log = []
   const s = {
     queues,
@@ -105,20 +141,69 @@ export function fakeSensor(opts) {
     signatureOk: false,
     proofsOk: true,
     get key() {
-      return o.key
+      return entry(slot).key
     },
     get bonded() {
-      return o.bonded
+      return entry(slot).bonded
+    },
+    get slot() {
+      return slot
+    },
+    keyFor(n) {
+      return (slots[n] || slots.any || {}).key || null
     },
     set(patch) {
       Object.assign(o, patch)
     },
+    idle() {
+      return chain
+    },
+    /** The watch asked the OS to bond (mstPair). Logged with its timing. */
+    bondCalls: [],
+    onBond() {
+      linkBonded = true
+      s.bondCalls.push(waiting07 || lateOnly ? 'after 07' : 'before 07')
+      if (lateOnly) {
+        s.lateBond = true
+        return
+      }
+      if (!waiting07) return
+      // bondDelay: the bond (08 01) completes that long after the request;
+      // secondBondAborts: another request meanwhile cancels it (the race).
+      if (o.bondDelay) {
+        if (pendingBond) {
+          if (o.secondBondAborts) {
+            clearTimeout(pendingBond)
+            pendingBond = null
+            s.bondAborted = true
+          }
+          return
+        }
+        pendingBond = setTimeout(() => {
+          pendingBond = null
+          waiting07 = false
+          entry(slot).bonded = true
+          push('3535', [0x08, 0x01])
+        }, o.bondDelay)
+        return
+      }
+      // bondOnCall: N bonds only on the Nth request after 07 (a popup
+      // the user accepts on the second request).
+      const after = s.bondCalls.filter((c) => c === 'after 07').length
+      if (after < (o.bondOnCall || 1)) return
+      waiting07 = false
+      entry(slot).bonded = true
+      push('3535', [0x08, 0x01])
+    },
     onWrite(id, bytes) {
       log.push(id + ' ' + hexs(bytes))
       if (o.silent) return
-      if (id === '3538') return inboundBytes(bytes)
-      if (id === '3534') return control(bytes)
-      if (id === '3535') return auth(bytes)
+      const copy = Uint8Array.from(bytes)
+      chain = chain.then(() => {
+        if (id === '3538') return inboundBytes(copy)
+        if (id === '3534') return control(copy)
+        if (id === '3535') return auth(copy)
+      })
     }
   }
   function push(id, bytes) {
@@ -130,7 +215,7 @@ export function fakeSensor(opts) {
     const parts = splitPackets(bytes, 20)
     for (const p of parts) push(id, p)
   }
-  function inboundBytes(bytes) {
+  async function inboundBytes(bytes) {
     inbound.push(Uint8Array.from(bytes))
     const all = joinPackets(inbound)
     if (all.length < inboundWant) return
@@ -139,18 +224,18 @@ export function fakeSensor(opts) {
     inboundWant = 0
     if (phase === 0 || phase === 1) {
       const pkt = parsePacket(got)
-      if (!pkt || !validateRound12(pkt, PARTY_CLIENT)) s.proofsOk = false
+      if (!pkt || !(await validateRound12(pkt, PARTY_CLIENT))) s.proofsOk = false
       if (phase === 0) w1 = pkt
       else w2 = pkt
     } else if (phase === 2) {
       const w3 = parsePacket(got)
-      if (!w3 || !validateRound3(sa.pub, sb.pub, w1.pub, w3, PARTY_CLIENT)) s.proofsOk = false
-      o.key = shortSharedKey(w3.pub, w2.pub, sb.priv, o.code)
+      if (!w3 || !(await validateRound3(sa.pub, sb.pub, w1.pub, w3, PARTY_CLIENT))) s.proofsOk = false
+      pendingKey = await shortSharedKey(w3.pub, w2.pub, sb.priv, o.code)
     } else if (phase === 'pop') {
-      s.signatureOk = ecdsaVerify(appPub, popChallenge, got)
+      s.signatureOk = await ecdsaVerify(appPub, popChallenge, got)
     }
   }
-  function auth(bytes) {
+  async function auth(bytes) {
     const op = bytes[0]
     if (op === 0x0a) {
       phase = bytes[1]
@@ -158,7 +243,7 @@ export function fakeSensor(opts) {
       let pkt
       if (phase === 0) pkt = sR1.bytes
       else if (phase === 1) pkt = sR2.bytes
-      else pkt = round3(sa.pub, sb.priv, w1.pub, w2.pub, o.code, PARTY_SENSOR).bytes
+      else pkt = (await round3(sa.pub, sb.priv, w1.pub, w2.pub, o.code, PARTY_SENSOR)).bytes
       // The real sensor interleaves the 0A ack between its packets.
       pushChunks('3538', pkt.subarray(0, 120))
       push('3535', [0x0a, 0x00, phase])
@@ -166,19 +251,36 @@ export function fakeSensor(opts) {
       return
     }
     if (op === 0x02) {
-      if (!o.key) return
+      linkBonded = false
+      slot = bytes.length >= 10 ? bytes[9] : 2
+      // A fresh J-PAKE key belongs to the slot of the request that follows it.
+      if (pendingKey) {
+        slots[slot] = { key: pendingKey, bonded: false }
+        pendingKey = null
+      }
+      const e = entry(slot)
+      if (!e.key) return
       const token = bytes.subarray(1, 9)
       challenge = Uint8Array.from([9, 8, 7, 6, 5, 4, 3, 2])
-      push('3535', [0x03, ...authHash(o.key, token), ...challenge])
+      const echo = Uint8Array.from(authHash(e.key, token))
+      if (o.badEcho) echo[0] ^= 0xff
+      push('3535', [0x03, ...echo, ...challenge])
       return
     }
     if (op === 0x04) {
-      const ok = hexs(bytes.subarray(1, 9)) === hexs(authHash(o.key, challenge))
-      const bond = o.bondByte != null ? o.bondByte : o.bonded ? 1 : 2
+      const e = entry(slot)
+      const ok = hexs(bytes.subarray(1, 9)) === hexs(authHash(e.key, challenge))
+      const bond = o.bondByte != null ? o.bondByte : e.bonded ? 1 : 2
       push('3535', [0x05, ok && o.authenticated ? 1 : 0, bond])
       return
     }
     if (op === 0x0b) {
+      if (bytes[1] === 2) {
+        s.certPhase2 = true
+        push('3535', [0x0b, 0x00, 0x02, 0, 0, 0, 0])
+        return
+      }
+      if (o.refuseCert === bytes[1]) return push('3535', [0x0b, 0x0f, bytes[1], 0, 0, 0, 0])
       phase = 'cert'
       inboundWant = bytes[2] | (bytes[3] << 8)
       const size = 100
@@ -195,10 +297,43 @@ export function fakeSensor(opts) {
       return
     }
     if (op === 0x0d) return push('3535', [0x0d, 0x00])
-    if (op === 0x06) return push('3535', [0x06, 0x00])
+    if (op === 0x06) {
+      if (o.finish === '01') {
+        entry(slot).bonded = true
+        return push('3535', [0x06, 0x01])
+      }
+      return push('3535', [0x06, 0x00])
+    }
     if (op === 0x07) {
+      if (o.refuse07) return push('3535', [0x07, 0x0f])
+      if (o.staleBond && linkBonded) return
+      if (o.needBondFirst) {
+        push('3535', [0x07, 0x00])
+        if (!linkBonded) {
+          lateOnly = true
+          return
+        }
+        if (o.bondDelay) {
+          // The bond finishes that long after 07 00 (a popup in between).
+          pendingBond = setTimeout(() => {
+            pendingBond = null
+            entry(slot).bonded = true
+            push('3535', [0x08, 0x01])
+          }, o.bondDelay)
+          return
+        }
+        entry(slot).bonded = true
+        return push('3535', [0x08, 0x01])
+      }
       push('3535', [0x07, 0x00])
-      o.bonded = true
+      // A real ONE+ already bonded to this device sends no 08 01.
+      if (o.noBondReply) return
+      // bondAfter07: 08 01 only once the OS bond is asked for after 07.
+      if (o.bondAfter07) {
+        waiting07 = true
+        return
+      }
+      entry(slot).bonded = true
       push('3535', [0x08, 0x01])
     }
   }
@@ -207,6 +342,7 @@ export function fakeSensor(opts) {
       o.ignoreEgv--
       return
     }
+    if (bytes[0] === 0x4e && o.egvNeedsBond && !linkBonded) return
     if (bytes[0] === 0x4e && o.egv) return push('3534', o.egv)
     if (bytes[0] === 0x59) {
       for (const r of o.backfill) push('3536', r)

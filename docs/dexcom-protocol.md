@@ -1,6 +1,6 @@
 # Dexcom ONE+ / G7 protocol notes
 
-Checked against xDrip+ `libkeks`, `Ob1G5StateMachine` and `EGlucoseRxMessage` (GPL-3.0-or-later, JamOrHam), and DiaBLE `DexcomG7.swift` (MIT, Guido Soranzio). The J-PAKE known answers are the vectors in xDrip+ `KeksCryptoTest`.
+The pairing code is derived from xDrip+ `libkeks`, with `Ob1G5StateMachine` and `EGlucoseRxMessage` (GPL-3.0-or-later, JamOrHam). That covers the J-PAKE rounds and proofs, the password encoding, the party ids, the proof signature and the glucose frame layout. The certificates and frame notes are from DiaBLE `DexcomG7.swift` (MIT, Guido Soranzio). The J-PAKE known answers are the vectors in xDrip+ `KeksCryptoTest`. See `NOTICE`.
 
 ONE+ and G7 use the same exchange. The watch treats `sensorType` 769 as ONE+ and 770 as G7. This release pairs ONE+ only: `parseScanJson` rejects 770 as not supported. To turn G7 on, add it to `isSupportedType` in `shared/sensor-config.js`. The client already picks the `DXCM` prefix for it.
 
@@ -24,9 +24,13 @@ Client characteristic configuration, as xDrip+ `Ob1G5StateMachine` sets it (`set
 | Characteristic | CCCD | When |
 |---|---|---|
 | 3538 | `0100` notifications | right after the GATT profile is built |
-| 3535 | `0200` **indications** | right after 3538 |
+| 3535 | `0200` **indications** | after 3538 is confirmed. If the sensor refuses `0200`, the watch writes `0100` |
 | 3534 | `0200` indications | after the `05` auth status. If no `4E` reply comes, the watch writes `0100` and asks once more |
-| 3536 | `0100` | after the `05` auth status |
+| 3536 | `0100` | after the first `4E` reading, and only when there is a gap to backfill |
+
+Each CCCD write waits for the sensor's confirmation (`mstOnDescWriteComplete`, up to 3 s) before the next one. The log shows `cccd 3535 0200 st 0`; a status of `-1` means no confirmation came. The order matters: a J-PAKE status on 3535 can be followed at once by 160 bytes on 3538, so 3538 must be on first.
+
+iOS encrypts the link by itself when a protected characteristic needs it. The watch does not, so when the 3534 CCCD write comes back with status 5 (insufficient authentication) or 15 (insufficient encryption), it calls `mstPair` once (`bond ask` in the log), waits 1.5 s and writes the CCCD again.
 
 Every characteristic, 3534 included, is declared with its `2902` descriptor in the Zepp profile, or the CCCD write has no target.
 
@@ -34,7 +38,22 @@ The BLE library's write queue waits for a write-complete flag after each write w
 
 xDrip+ asks Android to bond when the sensor answers the keep-alive (`Plugin.bondNow` in libkeks). Whether Zepp OS `mstPair` completes that bond is not known until **Dexcom check** is run on a watch. The client logs the boolean `mstPair` returns and continues either way.
 
-A ONE+ typically has a single connection slot. The watch connects, reads, and disconnects, so the official app can use the sensor between readings. Whether the official app is displaced during those few seconds has not been measured on a live sensor.
+## Slots and modes
+
+A G7-family sensor keeps independent pairings, one per slot. The slot is the last byte of the `02` auth request: `02` phone app, `01` receiver or pump, `03` directly connected smart watch. A key is valid only for the slot it was paired on.
+
+The companion app sends `mode` in the Dexcom JSON:
+
+| Mode | Slot | Effect |
+|---|---|---|
+| `coexist` (default, also when the field is missing) | `03` | The watch pairs next to the Dexcom app, which keeps slot `02`. |
+| `primary` | `02` | The watch takes the phone app's slot. The Dexcom app loses the sensor. |
+
+A watch is a separate device and cannot share the link the Dexcom app holds on the phone, so AmazCGM's Coexistence pairs on its own slot. Whether ONE+ accepts slot `03` is still to be seen on a live sensor (slot `01` would be the next candidate).
+
+The watch stores the slot with the key, and drops the key when the mode changes. The mode is part of the scan fingerprint, so changing it in the companion app is applied on the next Sync.
+
+The watch connects, reads, and disconnects, so other clients can use the sensor between readings.
 
 ## Pairing code and party ids
 
@@ -67,10 +86,10 @@ Reconnect: AES-128-ECB of `(token || token)` , first 8 bytes. The watch checks t
 
 On `3535`, commands. On `3538`, the long payloads, split into 20-byte writes.
 
-1. `02` + 8 random bytes + `02`
-2. Notify `03` + 8-byte echo + 8-byte challenge
+1. `02` + 8 random bytes + slot (`03` or `02`, see above)
+2. Notify `03` + 8-byte echo + 8-byte challenge. The watch only logs an echo that does not match (`token echo differs`); some firmware differs here. Step 4 decides.
 3. `04` + 8-byte AES of that challenge
-4. Notify `05 <auth> <bond>`. `auth == 1` is authenticated. `bond == 1` is bonded. `bond == 3` means the sensor wants the keys thrown away.
+4. Notify `05 <auth> <bond>`. `auth == 1` is authenticated. `bond == 1` is bonded. `bond == 3` means the sensor wants the keys thrown away. `bond == 2` is what a live ONE+ sent on every connection, before and after a pairing that ended in `08 01` and a reading, so the watch treats it as fine for a sensor it has a bond with.
 
 The `01 00` in DiaBLE's capture notes is the CCCD write, not a command. Opcode `01` is `txIdChallenge`. xDrip+ does not send it, and the watch does not either.
 
@@ -78,19 +97,78 @@ First contact, before step 2, three J-PAKE rounds. Each round is `0A <phase>` (`
 
 If step 5 says authenticated but not bonded:
 
-1. `0B <which> <length uint32 LE>` for certificates 0 and 1. The sensor answers a 7-byte `0B` whose uint16 at offset 3 is how many bytes it sends on `3538` (some of them can arrive before the `0B`). The watch then sends its own certificate the same way.
+1. `0B <which> <length uint32 LE>` for certificates 0 and 1, then `0B 02 00000000` (phase 2, no payload; reply `0B 00 02 …`). The sensor answers a 7-byte `0B` whose uint16 at offset 3 is how many bytes it sends on `3538` (some of them can arrive before the `0B`). The watch then sends its own certificate the same way.
 2. `0C` + 16 random bytes. The sensor sends 64 bytes on `3538`, then notifies `0C 00` + 16 bytes. The watch signs bytes `[2, 18)` of that notification with SHA-256-with-ECDSA and the app private key, and sends the raw `r || s` (64 bytes) on `3538`.
-3. `0D 00 02` (reply `0D …`), keep-alive `06 19` (reply `06 00`), `mstPair`, then bond `07`. A bonded sensor notifies `07 00` and `08 01`. The watch waits for each reply for a few seconds and logs what it got. A missing reply is logged, not fatal.
+3. `0D 00 02` (reply `0D …`), then `06 19` and `mstPair`. The `06` reply decides: `06 01` finishes the pairing. `06 00`, or no reply, is the older path: bond `07`, and the sensor notifies `07 00` and `08 01`. The watch waits for each reply for a few seconds and logs what it got.
+
+**Pairing needs the phone.** Round 3 and the key come from the phone (`DEX_SOLVE`); without it the watch needs about 37 s and the sensor hangs up after about 5 s. A pairing therefore starts only when the phone answers: a `DEX_PING` before the scan (else no scan, status **Open the Zepp app on the phone to pair**, retry in 30 s, code `nophone`), and at `found` a phone reply within the last 30 s (else `phone silent Ns, advert skipped`). `shake timeout` in the log means the watch cannot reach the Zepp app at all (Send log fails the same way). Reconnects with a stored key do not need the phone.
+
+**Reconnect** (stored key **with a bond record**, see below): login (`02`…`05`). `bond 1` → 3534; if refused, `mstPair` once (`mstPair true (3534 refused)`) and retry. `bond 2` → `mstPair` once (`mstPair true (reconnect)`), a vibration and **Accept the pairing request now**, up to 2 s for the popup; while it is open nothing is written (`popup shown`, `popup closed`), then 1.5 s for the pairing. Then the 3534 CCCD, retried every 3 s for about 20 s (never while a popup is open), then `4E`. No certificates and no `07`: after a stored-key login the sensor refused the certificates in 6 of 8 tries (`0b0f`), and without them it refuses `07` (`07 0f`). Only `auth 0` or `bond 3` deletes a key.
+
+**3534 needs an encrypted link.** At the first pairing the 3534 switch-on was confirmed 0.1 s after `08 01`. Without the link encrypted it fails (`cccd 3534 0200 st -1` or an ATT error).
+
+**What went wrong before (reading all logs).** The first pairing (19:45) made a bond and read glucose. The first reconnect called `mstPair`, then wrongly repeated certificates and `07`, waited for a new `08 01`, and deleted the key without ever trying 3534. The watch then paired from scratch several times. A new pairing very likely makes the sensor drop its old bond while the watch keeps its own; from then on `mstPair` hangs, 3534 fails, and a cut-off pairing brings up the popup. So the simple reconnect has not run yet on a bond both sides share.
+
+**A new key counts only once the sensor owns it.** At 23:34 a J-PAKE key was accepted in its own session (`auth 1`), its certificates were refused (`cert 1 refused 0f`), and at the next login the sensor refused it (`auth 0 bond 1`, `token echo differs`) while the earlier key from 23:17 (clean certificates, `0D 00`) would still have worked. So `pair()` keeps a new key in memory (`key accepted, not yet owned`) and stores it only on `0D 00`, `06 01` or `08 01` (`key stored`). A pairing that fails before that stores nothing and the next broadcast pairs again. Keys are never dropped for missing glucose: after 3 logins without glucose (`no data after login N`) the status says **Accept the pairing request on the watch when it appears**. (An earlier build re-paired after 3 misses; that replaced the good 23:17 key with one that never became valid.) Keys from builds before `PAIR_GEN = 2` are dropped once.
+
+**Pauses.** A rejected pairing code, or a rejected key in Primary mode, pauses the watch. **Connect** and every finished **Sync** (also "up to date") lift the pause (`clearDexcomPauses` in `shared/session.js`).
+
+**`07` needs the certificates.** The sensor answers `07` with `07 0f` unless the certificate exchange succeeded in the same connection. A status byte `0f` anywhere (`0b0f`, `0c0f`, `070f`) reads as "not allowed in this state". The exchange stops at the first status other than `00` (`cert 1 refused 0f`, code `cert`), and no `07` follows. The BLE library counts writes the stack refused (`tx 3538 dropped N`).
+
+**The pairing popup.** Zepp OS asks "pair with DX02ZB?" when a pending pairing is cut off (the app paused 50 ms after each `link down` that followed `mstPair`), or on a second `mstPair` while one is pending.
+
+**Bond order (decided by the 11:22 test on a factory-reset watch).**
+
+| Watch bond | Order | Result |
+|---|---|---|
+| none (19:45) | `06 00` → `mstPair` → `07` | `07 00`, `08 01` 1.3 s later, glucose, no popup |
+| shared (19:51) | `mstPair` → `07` | `07 00` at once (link encrypted); the old code then never tried 3534 |
+| stale (19:56–23:17) | `mstPair` → `07` | `07` gets no reply |
+| stale (23:55, 10:58) | `07` → `mstPair` | popup, accepted, no `08 01` |
+| none (11:22, after a factory reset) | `07` → `mstPair` | link drops 70 ms after `mstPair` |
+
+So the sensor needs the OS pairing already under way when it gets `07`. `bondLink` runs with `bondFirst`: `06 19` → `06 00` → `mstPair` (`mstPair true before 07`) → `07` at once → `07 00` → `08 01`, one `mstPair` only. The popup-aware wait stays (nothing written while a popup is open, 15 s more after it closes). No reply to `07` after `mstPair` logs `07 stalled after mstPair: watch holds an old bond`; only a factory reset of the watch clears that.
+
+**Bond record** (`dexcomBond.json`, `getWatchBond` in `shared/session.js`): `{ mac, serial, keyHex, at }`, saved on `08 01` or when 3534 switched on (`bond saved`). It lives apart from the Dexcom state because the watch's bond outlives a new scan. Rules:
+- A stored key without a bond record for this sensor is dropped (`key dropped: no bond yet`) and the watch pairs again. At 11:22 a key was stored at `0D 00` but the bond step failed. Logging in with it gives `bond 2`, and `mstPair` without `07` never bonds. No bond exists, so pairing again breaks nothing.
+- A bond record whose key is gone (lost, or rejected by the sensor) pauses with **Pairing again will break the Bluetooth bond / Tap Connect to pair anyway** (`rebond`). A new J-PAKE owner makes the sensor drop its bond (19:52 → 19:56) and the watch cannot drop its own. **Connect** calls `releaseWatchBond()` and allows the pairing.
+- Every dropped key logs why: `new code`, `new serial`, `slot`, `old gen`, `auth 0`, `bond 3`, `no bond yet`. An empty code or serial in a scan does not count as new.
+
+**Stale bond on the watch.** Since the first pairing (19:45) the watch keeps a Bluetooth bond (LTK) for the sensor. Each later J-PAKE pairing made the sensor drop its copy. `mstPair` then makes the watch encrypt with the old key, the sensor has none, the link stalls and Zepp OS asks "pair?" to replace the key:
+
+| Pairing | Watch already bonded? | `mstPair` before `07` → `07` reply | Result |
+|---|---|---|---|
+| 19:45 | no | `07 00` in 80 ms, `08 01` 1.3 s later | bonded, glucose |
+| 19:56, 19:59, 21:08, 23:17 | yes | none | no bond |
+
+A watch restart does not clear the bond, the watch has no paired-device list, and Zepp OS has no unpair call (only `mstPair`). Android apps can remove a bond and create a new one; Zepp OS cannot. So accepting the popup while the sensor still waits is the only way to replace the bond.
+
+**Without `bondFirst`** (kept for the popup tests only; it fails on the live sensor, see the table above): `06 19`; on `06 01` done (with `mstPair`). Else `07` first (`07 0f` → `bond refused`, return at once). On `07 00`: `mstPair`, a vibration and **Accept the pairing request now**. Then, in 250 ms steps for up to 2 s, `08 01` or the popup. If the popup came up, no further `mstPair` and no writes: the wait for `08 01` pauses while it is open and runs 15 s more after it closes. Only without a popup is `mstPair` called a second time after 2 s. Otherwise `08 01` is waited for until the link drops or about 20 s after `07`. Logged: `bond 07 → 0700`, `mstPair true +Nms`, `popup shown +Nms`, `popup closed +Nms`, `mstPair true again +Nms`, `bond reply 0801` with `bond 08 after N ms`, `no bond reply`, or `link down while waiting for 08 01`.
+
+**The race (23:55).** `07 00`, `mstPair` at +149 ms, the popup 210 ms later, the user accepted after 1.4 s, and 0.2 s after that the previous build called `mstPair` again on a fixed timer. That cancelled the pairing the user had just accepted: no `08 01`, no glucose. The popup pauses the app page (`onPause`) and its dismissal resumes it (`onResume`, logged `ui resume`); the page passes this to the client (`uiPaused`), and the bond steps wait for the user instead of racing them. The screen is held on during Dexcom work, so on this path a pause means the popup.
+
+Removed after testing: certificates and `07` on reconnects, "pair first" (`mstPair` right after connecting killed the link and ended in `GATT timeout`), and the profile flag `pair: true` (no effect).
+
+When the link drops, waiting CCCD writes and the GATT profile wait end at once (`link lost` instead of `GATT timeout` 20 s later) and nothing more is written; the watch no longer calls `mstPair` on a dead link.
+
+The signing nonce is kept and reused: reusing an ECDSA nonce reveals the signing key, and this key is the public app key of every xDrip+ / DiaBLE style client.
 
 The two certificates and the P-256 private key are DiaBLE's `keks_p1`, `keks_p2` and `keks_p3` (the key as PKCS#8), copied verbatim into `shared/dexcom/certs.js`. xDrip+ libkeks carries the same certificates. They identify this style of client. They are not per-sensor. `crypto.test.mjs` checks that the private key's public point is the point inside `keks_p3` and inside the second certificate.
 
 The derived 16-byte key is stored on the watch (`dexcomState.json`) together with the code, serial, MAC, activation time and last sequence. It is saved as soon as the sensor accepts it in the `05` status, before certificates and glucose, so a later failure does not force another pairing. A new code or serial wipes it.
 
+### Changing the sensor
+
+A new scan with a different code or serial (`sameSensor` false in `applyDexcomScan`, `shared/session.js`) wipes the Dexcom state (key, MAC, pauses). It also clears the bond record and adds the old sensor's MAC to `retiredMacs` (last 3, in `dexcomBond.json`).
+- The new sensor has a new address with no bond on the watch, so the pairing takes the clean path: phone solve, `mstPair` before `07`, `08 01`, `bond saved`. No factory reset is needed. The old sensor's bond stays in the watch's store (Zepp OS cannot remove it) but belongs to another address.
+- A ONE+ keeps advertising for a while after its session ends. `scanOnce` skips retired addresses (`old sensor ignored …`, once per scan); otherwise J-PAKE with the new code would end in `auth 0` and, after 3 tries, **Pairing code rejected**.
+- The bond record stores the code as well, and `bondFor()` needs serial and code to match. Scans without a serial therefore never tie an old record to a new sensor (which would wrongly pause with `rebond`).
+
 ### Wrong code, stale key
 
-The J-PAKE proofs do not depend on the code, so a wrong code passes all three rounds. It shows up as an echo mismatch (or `auth == 0`) in the first challenge with the new key. The client reports that as a rejected pairing code. After 3 in a row it stops, shows **Pairing code rejected**, and stores the code as `rejectedCode`. It tries again when a scan JSON with a different code arrives (which wipes the state) or when `rescanApplied()` runs.
+The J-PAKE proofs do not depend on the code, so a wrong code passes all three rounds. It shows up as `auth == 0` in the first challenge with the new key. The client reports that as a rejected pairing code. After 3 in a row it stops, shows **Pairing code rejected**, and stores the code as `rejectedCode`. It tries again when a scan JSON with a different code arrives (which wipes the state) or when `rescanApplied()` runs.
 
-A stored key the sensor no longer accepts (echo mismatch, `auth == 0`, or `bond == 3`) is deleted, and the next advert pairs again with keys built before connecting. A timeout keeps the key. The key is a function of the pairing code and the ephemeral keys of that handshake, not of the phone, so a key made on the watch is the one later connections use.
+A stored key the sensor no longer accepts (`auth == 0`, or `bond == 3`) is deleted. In Coexistence the next advert pairs again with keys built before connecting. In Primary the watch stops instead and shows **Key rejected (Primary)**: in the phone slot this usually means the Dexcom app paired again, and pairing back would take the slot from it. A new Sync starts again. A timeout keeps the key. The key is a function of the pairing code and the ephemeral keys of that handshake, not of the phone, so a key made on the watch is the one later connections use.
 
 ## Glucose and backfill
 
@@ -128,7 +206,16 @@ The advert phase (time of the last advert, modulo 5 minutes) is stored. With a k
 | Error on the link | 15 s once, then the next advert |
 | Sensor asks for pairing, or wrong code (below the limit) | 15 s |
 
-Each session has a generation number. `park()`, `stop()` and a restart of a stuck session (one busy longer than a full scan window plus 3 minutes) bump it, and every await in the older session then throws, so two sessions never share the link. Every session ends with one teardown: stop the scan, destroy the GATT profile, disconnect, release the screen. The per-minute tick restarts a sleep timer that is more than 15 s late.
+Each session has a generation number. `park()`, `stop()` and a restart of a stuck session (one busy longer than a full scan window plus 3 minutes) bump it, and every await in the older session then throws, so two sessions never share the link. Every session ends with one teardown: stop the scan, destroy the GATT profile, disconnect, release the screen. The per-minute tick restarts a sleep timer that is more than 15 s late, and a session connected for more than 150 s (`LINKED_MAX_MS`, `session stuck after connect`).
+
+**Page close: same path as Libre.** Bluetooth runs only in the page; the service only watches and relaunches it. On close the page keeps the client (`holdClient`) and calls `detach()`. On reopen it adopts the client and calls `rearmWatchdog()`. What the old page owned dies with it: timers, the minute tick, and a session in flight.
+
+At 12:56 the page closed 0.5 s into a session. The adopted client stayed "busy" with no minute tick: no reading and no service restart for 26 min.
+
+Now `detach()` marks the client orphaned (`page closed during session` if busy), and `rearmWatchdog()` does what the Libre client does:
+- it always rebuilds the minute tick
+- it restarts a session that was in flight (`held session cut by page close, restarting`)
+- it re-arms the sleep timer for the same time (`held timer rearmed`, or `held timer late, running now`)
 
 Elliptic-curve points are kept in Jacobian coordinates through each scalar multiplication, and proofs are checked with one combined multiply (Shamir's trick). One multiply takes about 1 ms on a desktop, down from 12 ms.
 
@@ -138,8 +225,36 @@ Elliptic-curve points are kept in Jacobian coordinates through each scalar multi
 - Does Zepp OS deliver indications through `mstOnCharaNotification`? The same check answers it.
 - Does 3534 take an indication (xDrip+) or a notification? The client tries `0200`, falls back to `0100` once, and logs which one answered.
 - Does `mstPair` finish a bond the sensor accepts? **Dexcom check** logs the call. The full client logs it again during the certificate step, together with the `08` reply.
-- How long one P-256 multiplication takes on the Bip Max. The same page times one multiplication. Rounds 1 and 2 are computed before the scan so the sensor is not waiting on them. Round 3, the key and the proof checks (about 8 multiplications) still run while it is connected.
-- Whether `BigInt` exists in the watch's QuickJS. The page says so if it does not. The crypto modules do not call `BigInt` until a Dexcom session starts, so a Libre session still loads.
+- How long one P-256 multiplication takes on the Bip Max: about 3.4 s (**Dexcom check**: 6 multiplications in 20.4 s).
+
+### Curve maths on the watch
+
+- **The sensor's limit.** A ONE+ drops the link about **5 s after its last packet** when no answer comes. Logged three times within 0.1 s: rounds 1–2 done 1.6 s after `Pairing…`, then `link down +8s`, 5.3 s into the watch's round 3. Nothing found extends it: the `06` keep-alive works only after login. Phone apps never reach the limit because their maths is native code and takes milliseconds; the official app finishes J-PAKE, certificates and proof in about 3 s.
+- **The watch is too slow.** One P-256 multiplication takes about **13 s** on a Bip Max (`keys 54051 ms (pauses 695, 9365 ms)` for 3.5 multiplications; **Dexcom check** shows `P-256 mul 20422 ms` for one). Round 3 and the key need about 2.8 multiplications after the sensor's round 3 arrives, about 37 s.
+- **Phone-assisted pairing.** So that maths runs on the phone, in the Zepp side service (`shared/dexcom/assist.js`, the same code; 10 ms in Node). The page sends requests through `hooks.onAssist` (`askSideService` in `page/index.js`):
+  - `DEX_KEYS` (6 s): the four key stages, before the scan. Stored as `pendingKeys` like keys built on the watch (`keys phone N ms`).
+  - `DEX_SIGN` (6 s): a prepared ECDSA nonce `{ r, 1/k }` for the certificate step, stored as `signNonce` and used once (`sign nonce phone N ms`). Kept ready before every scan, so the stored-key path that still needs certificates never waits on a multiplication either.
+  - `DEX_SOLVE` (3 s): after the sensor's round 3, our round 3 and the key (`solve phone N ms`).
+  - `DEX_PING`: every 20 s while scanning to pair and once at `found`. When it fails the status adds **Open the Zepp app on the phone to pair**.
+  - The watch sends random seed bytes with `DEX_KEYS`/`DEX_SIGN`; each secret is the phone's random bytes XOR a slice of the seed, so a poor random source on the phone does not weaken it.
+  - What leaves the watch: key pair B's secret, the sensor's public points and the 4-digit code, to the user's own phone over the Zepp link. The resulting key comes back. After pairing, readings use only the stored key (AES) and never need the phone.
+  - Without a phone answer every step falls back to the watch (`solve phone failed … ms: …`), which works on faster watches and in the tests.
+- **Order of round 3.** After round 2 the watch asks for the sensor's round 3 at once (`0a02`), then solves. The prepared keys are dropped only just before our round 3 is written (`onCommit` in `pakeRounds`): a link lost before that keeps them, because only public values were sent. `sensor rounds a b c` logs the first 4 bytes of each sensor round, to see whether a sensor repeats them across connections.
+- **Slices.** The maths shares the page's only thread with taps, drawing and the Zepp phone link. On the app page a pause costs much more than the delay asked for: 4 multiplications took 80 s there, against 3.4 s each on the small Dexcom check page. So pauses are kept few. Two profiles:
+  - Before connecting: 50 ms of work, then a 10 ms pause.
+  - Linked: 1000 ms of work, then a 1 ms pause. The UI is frozen for those seconds.
+  - Each stage logs its pauses: `keys 14000 ms (pauses 120, 3100 ms)`, `r3 …`, `key …`. A stage cut short logs as `r3 cut …`.
+- **No allocation in the inner loops.** `bn.js` has in-place forms (`mmulTo`, `msqrTo`, `addTo`, `subTo`; the output may be an input) and a dedicated squaring. `p256.js` keeps a Jacobian accumulator and twelve scratch values, so a point doubling or addition allocates nothing. In Node a multiplication went from 14 ms to 2 ms.
+- **Short key pair B.** The secret x2 of key pair B is 128 bits (`SHORT_SECRET_BITS` in `jpake.js`), so round 3 (x134·x2s, with x2s = x2·code at most 160 bits) and the key need less work while the sensor waits. The cost: recovering x2 from its public point takes about 2^64 curve operations instead of 2^128. Proof nonces stay 256 bits. A short nonce next to a short secret would let a listener test all 10 000 codes offline. Stored stages carry `v: 2`; older ones are rebuilt.
+- **Fewer inversions.** The three points that make round 3's base are summed in one Jacobian pass (`sum` in `p256.js`), with one inversion instead of two.
+- **Held in the menu.** While the settings menu is open, the maths before connecting waits completely (`holdMaths`), from before the first stage as well as at every pause, so **Send log** works while keys are built. Once linked it never waits.
+- **Pairing traffic.** Every write to 3535 and every message from it is logged by its first two bytes (`tx 3535 0a00`, `rx 3535 0501`), and each finished 3538 stream read by its size (`rx 3538 160b`). This shows where a pairing stops, before or after the sensor's replies.
+- **Link down.** When the sensor drops the link, the log says `link down +Ns` (seconds since `connected`), and the maths stops at its next pause instead of running on for a dead link. `rounds 1-2 N ms` shows how long the first two exchanges took.
+- **Key in one pass.** The shared point x2·(B − x2s·X4) is computed as x2·B + (x2·x2s)·(−X4) with one `multiplyAdd` (Shamir's trick) instead of two multiplications.
+- **Rounds 1 and 2 before the scan.** They are built before scanning (four stages, one multiplication each), and every finished stage is stored as `pendingKeys` in the Dexcom state. The page closes when the screen goes off, so a reopened page continues from the last stored stage instead of starting over. The screen is kept on while keys are built and while the watch talks to the sensor. A set of keys is used for one J-PAKE only and is deleted when pairing starts.
+- **No proof checks while connected.** The client does not verify the sensor's three Schnorr proofs (`CHECK_SENSOR_PROOFS` in `shared/dexcom-client.js`). Each check is about one multiplication while the sensor waits, and the key does not depend on them. They only guard against a fake sensor, and a 4-digit code is guessable anyway. Point-on-curve checks still run.
+- **Maths left while connected.** Round 3 (a 160-bit and a 256-bit multiplication) and the key (one 256-bit Shamir pass), about 2.8 multiplications, done by the phone when it answers. The log names each stage with its time (`solve phone`, or `r3` and `key` on the watch; `sign prepared` or `sign`).
+- The watch's QuickJS has no `BigInt`. The curve maths runs on the plain-number limb arithmetic in `shared/dexcom/bn.js`, which is slower; that is why the time-critical part of pairing runs on the phone.
 - Whether ONE+ drops the official app while the watch is connected. Not measured. The client disconnects after the reading and sleeps until about 10 seconds before the next expected advert.
 - What the ONE+ advert name holds after `DX02`. The watch takes any `DX02…` name (or a stored MAC, or a nameless advert with service `FEBC`). A serial is used as a filter only when it is written as a full advert name (`DX02…`).
 

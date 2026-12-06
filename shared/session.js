@@ -38,6 +38,8 @@ const store = new LocalStorage()
 const COUNT_FILE = 'libreUnlockCount.txt'
 const SCAN_FILE = 'libreScan.json'
 const DEXCOM_FILE = 'dexcomState.json'
+// The watch's Bluetooth bond with the sensor (see getWatchBond).
+const DEXCOM_BOND_FILE = 'dexcomBond.json'
 const LIVE_FILE = 'libreLive.json'
 const SVC_FILE = 'libreSvc.json'
 const HISTORY_FILE = 'libreHistory.json'
@@ -323,6 +325,14 @@ function applyDexcomScan(incoming, raw) {
   store.setItem(SCAN_KEY, raw)
   writeFileScan(raw)
   if (!same) {
+    // A new sensor: the old one's address is retired, and the watch's bond
+    // record (which belongs to the old sensor) no longer applies.
+    let oldMac = ''
+    try {
+      oldMac = getDexcomState().mac
+    } catch (e) {}
+    retireMac(oldMac)
+    clearWatchBond()
     clearDexcomState()
     // A Libre phase is a 60 s slot, a Dexcom one a 5 min slot.
     saveAdvertPhase(-1)
@@ -1061,13 +1071,36 @@ function emptyDexcomState() {
   return {
     code: '',
     serial: '',
+    slot: 0,
     keyHex: '',
     mac: '',
     activationMs: 0,
     lastSequence: 0,
     lastTxTime: 0,
-    rejectedCode: ''
+    rejectedCode: '',
+    keyRejected: '',
+    // Finished prepareKeys() stages (hex), kept across page restarts.
+    pendingKeys: null,
+    // Prepared ECDSA nonce { r, kInv } (hex) for the certificate step; used once.
+    signNonce: null,
+    // The sensor accepted our proof for this key (0D 00, 06 01 or 08 01).
+    owned: false,
+    // Build generation of the key (dexcom-client.js PAIR_GEN); older keys are dropped once.
+    pairGen: 0,
+    // Accepted logins in a row without glucose.
+    noData: 0
   }
+}
+
+/**
+ * Lift the Dexcom pauses (rejected pairing code, rejected key in Primary
+ * mode). The user asked for another try with Connect or Sync.
+ */
+export function clearDexcomPauses() {
+  try {
+    const st = getDexcomState()
+    if (st.rejectedCode || st.keyRejected) saveDexcomState({ ...st, rejectedCode: '', keyRejected: '' })
+  } catch (e) {}
 }
 
 export function getDexcomState() {
@@ -1089,6 +1122,80 @@ export function saveDexcomState(next) {
 
 export function clearDexcomState() {
   writeTextFile(DEXCOM_FILE, JSON.stringify(emptyDexcomState()))
+}
+
+/**
+ * The OS bond (LTK) the watch shares with the sensor: { mac, keyHex, at },
+ * saved on 08 01 or when 3534 switched on after mstPair. Kept apart from the
+ * Dexcom state on purpose: a new scan wipes that state, but the watch keeps
+ * its bond, and Zepp OS cannot remove it. A key without a bond record is not
+ * used for reconnects; a bond record without a key means pairing again would
+ * break the bond (the sensor drops its copy for a new J-PAKE owner).
+ */
+function readBondFile() {
+  const raw = readTextFile(DEXCOM_BOND_FILE)
+  if (!raw) return { bond: null, retiredMacs: [] }
+  try {
+    const o = JSON.parse(raw) || {}
+    // An earlier layout held the record itself.
+    const bond = o.bond !== undefined ? o.bond : o.mac ? o : null
+    const retiredMacs = Array.isArray(o.retiredMacs) ? o.retiredMacs.map(String) : []
+    return { bond: bond && bond.mac ? bond : null, retiredMacs: retiredMacs }
+  } catch (e) {
+    return { bond: null, retiredMacs: [] }
+  }
+}
+
+function writeBondFile(file) {
+  writeTextFile(DEXCOM_BOND_FILE, JSON.stringify({ bond: file.bond || null, retiredMacs: file.retiredMacs || [] }))
+}
+
+export function getWatchBond() {
+  return readBondFile().bond
+}
+
+export function saveWatchBond(bond) {
+  const file = readBondFile()
+  writeBondFile({ bond: bond && bond.mac ? bond : null, retiredMacs: file.retiredMacs })
+}
+
+export function clearWatchBond() {
+  const file = readBondFile()
+  writeBondFile({ bond: null, retiredMacs: file.retiredMacs })
+}
+
+/**
+ * Addresses of earlier sensors (newest last, at most RETIRED_MAX). A ONE+
+ * keeps advertising for a while after its session ends; pairing it with the
+ * new sensor's code would end in auth 0 and a "Pairing code rejected" pause.
+ */
+export function getRetiredMacs() {
+  return readBondFile().retiredMacs
+}
+
+function retireMac(mac) {
+  const m = String(mac || '').trim().toLowerCase()
+  if (!m) return
+  const file = readBondFile()
+  const list = file.retiredMacs.filter((x) => String(x).toLowerCase() !== m)
+  list.push(m)
+  writeBondFile({ bond: file.bond, retiredMacs: list.slice(-RETIRED_MAX) })
+}
+
+const RETIRED_MAX = 3
+
+/**
+ * Connect tap: when the key that goes with the bond is gone, the user asked
+ * to pair again anyway. Drops the bond record so the next broadcast pairs
+ * (the watch's own copy stays; a fresh J-PAKE makes the sensor drop its).
+ */
+export function releaseWatchBond() {
+  try {
+    const bond = getWatchBond()
+    if (!bond) return
+    const st = getDexcomState()
+    if (!(st.keyHex && st.keyHex === bond.keyHex)) clearWatchBond()
+  } catch (e) {}
 }
 
 export function saveSvcAliveAt() {

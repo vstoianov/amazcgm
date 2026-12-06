@@ -217,6 +217,11 @@ function startAlertVibrate(durationMs) {
   } catch (e) {}
 }
 
+/** One short vibration, e.g. to draw attention to a system prompt. */
+export function buzz(durationMs) {
+  startAlertVibrate(durationMs || 400)
+}
+
 export function playTestAlert(durationSec) {
   const sec = Math.max(1, Math.min(10, Number(durationSec) || 2))
   const ms = sec * 1000

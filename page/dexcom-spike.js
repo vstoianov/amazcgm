@@ -1,7 +1,8 @@
 /**
  * Probe for Dexcom ONE+ on Zepp OS. Open it from the menu (Dexcom check).
  *
- * 1. Checks BigInt and times one P-256 multiplication.
+ * 1. Times plain number maths and one P-256 multiplication. The
+ *    multiplication pauses every 25 ms so the page stays responsive.
  * 2. Scans for a DX02 / DXCM advert and connects.
  * 3. Turns on 3538 notifications and 3535 indications (0200), writes 0A 00
  *    (start of J-PAKE round 1), and counts what comes back on each.
@@ -17,7 +18,7 @@ import { createWidget, widget, align, prop } from '@zos/ui'
 import { BLEMaster } from '../lib/ble-master'
 import { trace } from '../shared/trace'
 import { deviceName, ensureBlePermission, formatMac, toBytes, uuidTail } from '../shared/ble-util'
-import { bigIntAvailable, timeScalarMul } from '../shared/dexcom/p256'
+import { getPause, setPause, timeScalarMul } from '../shared/dexcom/p256'
 import { bytesToHex, pakeCommand } from '../shared/dexcom/frames'
 
 const SERVICE = 'f8083532-849e-531c-c594-30f1f86a4ea5'
@@ -28,6 +29,35 @@ const LISTEN_MS = 5000
 
 let ble = null
 let scanTimer = null
+let destroyed = false
+
+/**
+ * 20,000 multiply-adds on doubles (what bn.js does) and on 32-bit integers.
+ * If doubles are much slower, the watch does them in software.
+ */
+function numberBench() {
+  let t = Date.now()
+  let a = 0
+  for (let i = 0; i < 20000; i++) a = (a + 12345678 * (i & 0xffffff)) % 16777216
+  const dbl = Date.now() - t
+  t = Date.now()
+  let b = 0
+  for (let i = 0; i < 20000; i++) b = (b + Math.imul(i, 4093)) | 0
+  return { dbl: dbl, int: Date.now() - t, sink: a + b }
+}
+
+async function timedMultiply() {
+  const hook = () =>
+    new Promise((resolve, reject) => {
+      setTimeout(() => (destroyed ? reject(new Error('page closed')) : resolve()), 10)
+    })
+  setPause(hook, 25)
+  try {
+    return await timeScalarMul()
+  } finally {
+    if (getPause() === hook) setPause(null)
+  }
+}
 
 function charId(uuid) {
   const text = String(uuid || '').replace(/-/g, '').toLowerCase()
@@ -93,18 +123,23 @@ Page({
         label.setProperty(prop.TEXT, lines.join('\n'))
       } catch (e) {}
     }
-    if (!bigIntAvailable()) {
-      say('BigInt missing.\nJ-PAKE cannot run on this watch.')
-      return
-    }
-    const timed = timeScalarMul()
-    say('P-256 mul ' + timed.ms + ' ms ' + (timed.ok ? 'ok' : 'BAD'))
-    say('scanning (up to 6 min)…')
-    ble = new BLEMaster()
-    this.run(say).catch((e) => {
+    destroyed = false
+    const bench = numberBench()
+    say('20k mul-add: double ' + bench.dbl + ' ms, int ' + bench.int + ' ms')
+    say('timing P-256 mul…')
+    this.start(say).catch((e) => {
       say('stopped: ' + ((e && e.message) || e))
       cleanup()
     })
+  },
+
+  async start(say) {
+    const timed = await timedMultiply()
+    say('P-256 mul ' + timed.ms + ' ms ' + (timed.ok ? 'ok' : 'BAD'))
+    if (destroyed) return
+    say('scanning (up to 6 min)…')
+    ble = new BLEMaster()
+    await this.run(say)
   },
 
   async run(say) {
@@ -219,6 +254,7 @@ Page({
   },
 
   onDestroy() {
+    destroyed = true
     cleanup()
     ble = null
   }
