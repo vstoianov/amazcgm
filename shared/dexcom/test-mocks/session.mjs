@@ -5,11 +5,12 @@ export const mock = {
   wanted: false,
   backfilled: [],
   bond: null,
-  retiredMacs: []
+  retiredMacs: [],
+  bondedMacs: []
 }
 
 function empty() {
-  return { code: '', serial: '', keyHex: '', mac: '', activationMs: 0, lastSequence: 0, lastTxTime: 0, rejectedCode: '', keyRejected: '', slot: 0, pendingKeys: null, signNonce: null, owned: false, pairGen: 0, noData: 0 }
+  return { code: '', serial: '', keyHex: '', mac: '', activationMs: 0, lastSequence: 0, lastTxTime: 0, rejectedCode: '', keyRejected: '', slotRefused: '', bondLost: '', bondStale: '', staleTry: '', slot: 0, pendingKeys: null, signNonce: null, owned: false, pairGen: 0, noData: 0 }
 }
 mock.state = empty()
 
@@ -36,13 +37,32 @@ export function backfillHistory(points) {
   mock.backfilled.push(...points)
 }
 export function clearDexcomPauses() {
-  if (mock.state) mock.state = { ...mock.state, rejectedCode: '', keyRejected: '' }
+  if (!mock.state) return
+  if (mock.state.bondStale) mock.state = { ...mock.state, bondStale: '', staleTry: mock.state.bondStale }
+  if (mock.state.bondLost) {
+    mock.state = { ...mock.state, rejectedCode: '', keyRejected: '', slotRefused: '', bondLost: '', keyHex: '', owned: false, noData: 0, staleTry: String(mock.state.mac || '').toLowerCase() }
+    mock.bond = null
+    return
+  }
+  mock.state = { ...mock.state, rejectedCode: '', keyRejected: '', slotRefused: '' }
 }
 export function getWatchBond() {
   return mock.bond && mock.bond.mac ? { ...mock.bond } : null
 }
 export function saveWatchBond(bond) {
-  mock.bond = bond ? { ...bond } : null
+  if (!(bond && bond.mac)) {
+    mock.bond = null
+    return
+  }
+  const mac = String(bond.mac).toLowerCase()
+  const prev = mock.bond
+  const same = prev && String(prev.mac).toLowerCase() === mac && prev.keyHex === bond.keyHex
+  const overOld = same ? !!prev.overOld : mock.bondedMacs.includes(mac)
+  mock.bondedMacs = mock.bondedMacs.filter((x) => x !== mac).concat([mac])
+  mock.bond = { ...bond, overOld: overOld }
+}
+export function getBondedMacs() {
+  return mock.bondedMacs.slice()
 }
 export function clearWatchBond() {
   mock.bond = null

@@ -13,6 +13,7 @@ import {
   bondLink,
   certificates,
   challengeAuth,
+  CHUNK_GAP_MS,
   KEY_STAGES,
   pair,
   prepareKeys,
@@ -38,13 +39,16 @@ function makeIo(sensor) {
   const io = {
     logs,
     bonds: 0,
-    write(id, bytes) {
-      sensor.onWrite(id, bytes)
+    write(id, bytes, noResponse) {
+      if (id === '3538') io.chunks.push(noResponse ? 'fast' : 'acked')
+      sensor.onWrite(id, bytes, !!noResponse)
     },
+    chunks: [],
     async expect(id, pred, ms) {
       await sensor.idle()
       const until = clock + ms
       while (clock < until) {
+        if (sensor.hungUp) throw err('link', 'link lost')
         const q = sensor.queues[id]
         while (q.length) {
           const b = q.shift()
@@ -55,12 +59,19 @@ function makeIo(sensor) {
       }
       throw err('timeout', 'no reply on ' + id)
     },
-    async collect(id, total, ms) {
+    async collect(id, total, ms, stopOn) {
       await sensor.idle()
       const until = clock + ms
       const parts = []
       let got = 0
       while (got < total && clock < until) {
+        if (sensor.hungUp) throw err('link', 'link lost')
+        if (stopOn) {
+          const q = sensor.queues[stopOn.id]
+          for (let i = 0; i < q.length; i++) {
+            if (stopOn.pred(q[i])) throw stopOn.error(q.splice(i, 1)[0])
+          }
+        }
         const b = sensor.queues[id].shift()
         if (b) {
           parts.push(b)
@@ -148,10 +159,96 @@ async function rejects(fn, code) {
 // 5. Sensor says not authenticated, or wants the bond dropped.
 {
   const key = new Uint8Array(16).fill(3)
+  // The sensor has our key (the token echo matches) and still says no: the
+  // slot is refused (18:56–19:31), not the key.
   const io = makeIo(await fakeSensor({ key, authenticated: false }))
-  check('unauthenticated status is a rejected key', await rejects(() => challengeAuth(io, key), 'key'))
+  check('refusal with a matching key is a refused slot', await rejects(() => challengeAuth(io, key), 'slot'))
+  check('refusal logged in full', io.logs.some((l) => /^auth 0 bond 2 \(050002, key matches\)$/.test(l)))
+  const ioWrong = makeIo(await fakeSensor({ key, authenticated: false }))
+  check('refusal with another key stays a rejected key', await rejects(() => challengeAuth(ioWrong, new Uint8Array(16).fill(9)), 'key'))
+  check('wrong key logged as differs', ioWrong.logs.some((l) => /key differs\)$/.test(l)))
   const io2 = makeIo(await fakeSensor({ key, bondByte: 3 }))
   check('bond 3 asks for a new pairing', await rejects(() => challengeAuth(io2, key), 'unbond'))
+}
+
+// 5b. A chunk of our round packet is lost (write without response): the
+// sensor answers the next round command with 0A 03 (19:44, 21:39). The
+// pairing stops at once with pakeref instead of waiting for the hang-up.
+{
+  for (const [lose, round] of [
+    [3, 1],
+    [12, 2]
+  ]) {
+    const sensor = await fakeSensor({ code: '1234', loseFast: lose })
+    const io = makeIo(sensor)
+    const start = io.now()
+    let err = null
+    try {
+      await pair(io, '1234', await prepareKeys())
+    } catch (e) {
+      err = e
+    }
+    check('lost chunk in round ' + round + ': pakeref round ' + round, err && err.code === 'pakeref' && err.round === round && sensor.lostChunks === 1)
+    check('round ' + round + ' refusal logged and quick', io.logs.includes('pake round ' + round + ' refused 0a03') && io.now() - start < 3000)
+  }
+  // Round 3: the sensor hangs up on the 02 after it (20:01, 21:38).
+  const sensor = await fakeSensor({ code: '1234', loseFast: 20 })
+  const io = makeIo(sensor)
+  let err = null
+  try {
+    await pair(io, '1234', await prepareKeys())
+  } catch (e) {
+    err = e
+  }
+  check('lost chunk in round 3: hang-up read as pakeref round 3', err && err.code === 'pakeref' && err.round === 3 && sensor.hungUp)
+  check('round 3 refusal logged', io.logs.includes('pake round 3 refused (link down after r3)'))
+  // 3538 refuses writes with response (22:29: write status -1 on every
+  // chunk): every chunk goes without response, CHUNK_GAP_MS apart.
+  const sensorD = await fakeSensor({ code: '1234' })
+  const ioD = makeIo(sensorD)
+  const at = []
+  const write = ioD.write
+  ioD.write = (id, bytes, nr) => {
+    if (id === '3538') at.push(ioD.now())
+    return write(id, bytes, nr)
+  }
+  let drops = 2
+  ioD.dropped = () => {
+    const d = drops
+    drops = 0
+    return d
+  }
+  let completes = 0
+  ioD.completes = () => {
+    const c = completes
+    completes = 0
+    return c
+  }
+  await pair(ioD, '1234', await prepareKeys())
+  check('every chunk without response', ioD.chunks.length > 24 && ioD.chunks.every((c) => c === 'fast'))
+  check('chunks ' + CHUNK_GAP_MS + ' ms apart', CHUNK_GAP_MS === 70 && at[1] - at[0] === CHUNK_GAP_MS && at[7] - at[0] === 7 * CHUNK_GAP_MS)
+  check('one line per packet with completes and refused', ioD.logs.includes('r1 out 8, completes 0, resent 0, refused 2') && ioD.logs.includes('r2 out 8, completes 0, resent 0, refused 0') && ioD.logs.includes('r3 out 8, completes 0, resent 0, refused 0'))
+  check('without a completes counter the line says ?', io.logs.some((l) => /^r1 out 8, completes \?, resent 0, refused 0$/.test(l)))
+
+  // With io.writeChunk (the watch): each chunk waits for its write-complete
+  // callback; a chunk without one (lost) is sent again in the same packet.
+  const sensorW = await fakeSensor({ code: '1234', loseFast: 5 })
+  const ioW = makeIo(sensorW)
+  ioW.writeChunk = async (id, bytes) => sensorW.onWrite(id, bytes, true) !== false
+  const resW = await pair(ioW, '1234', await prepareKeys())
+  check('writeChunk: lost chunk resent, pairing completes', sensorW.lostChunks === 1 && sensorW.proofsOk && hexs(resW.key) === hexs(sensorW.key))
+  check('writeChunk: resent counted', ioW.logs.includes('r1 out 8, completes ?, resent 1, refused 0') && ioW.logs.includes('r2 out 8, completes ?, resent 0, refused 0'))
+  // A chunk that never goes out: the packet is given up as pakeref.
+  const sensorX = await fakeSensor({ code: '1234', loseFast: 2, loseAlways: true })
+  const ioX = makeIo(sensorX)
+  ioX.writeChunk = async (id, bytes) => sensorX.onWrite(id, bytes, true) !== false
+  let errX = null
+  try {
+    await pair(ioX, '1234', await prepareKeys())
+  } catch (e) {
+    errX = e
+  }
+  check('writeChunk: unsent chunk is pakeref after 3 tries', errX && errX.code === 'pakeref' && sensorX.lostChunks === 3 && ioX.logs.includes('r1 chunk 2 not sent'))
 }
 
 // 6. Silent sensor times out instead of hanging.
@@ -315,7 +412,7 @@ async function rejects(fn, code) {
     onCommit: () => committed++
   })
   check('phone solve pairs with the sensor', hexs(res.key) === hexs(sensor.key) && sensor.bonded)
-  check('phone solve logged, no local r3', io.logs.some((l) => /^solve phone \d+ ms$/.test(l)) && !io.logs.some((l) => /^r3 /.test(l)))
+  check('phone solve logged, no local r3', io.logs.some((l) => /^solve phone \d+ ms$/.test(l)) && !io.logs.some((l) => /^r3 \d+ ms/.test(l)))
   check('solve asked once, commit once', calls.length === 1 && committed === 1)
   check('sensor round fingerprints logged', io.logs.some((l) => /^sensor rounds [0-9a-f]{8} [0-9a-f]{8} [0-9a-f]{8}$/.test(l)))
   check('phone gets no pairing secret beyond key pair B', Object.keys(calls[0]).sort().join() === 'aPub,b3,bPriv,code,x3,x4')

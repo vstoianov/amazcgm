@@ -1079,6 +1079,17 @@ function emptyDexcomState() {
     lastTxTime: 0,
     rejectedCode: '',
     keyRejected: '',
+    // '<code>:<slot>' the sensor refused although it had our key (05 00 with
+    // a matching token echo): the slot is taken, e.g. by the Dexcom app.
+    slotRefused: '',
+    // '<code>:<slot>' whose stored key logs in but whose Bluetooth bond no
+    // longer encrypts the link (the sensor dropped it; the watch kept its own).
+    bondLost: '',
+    // MAC of a sensor the watch already holds an old Bluetooth bond for:
+    // a new pairing cannot bond (Zepp OS cannot remove the old one), so the
+    // watch waits for a factory reset. staleTry: Connect allowed one try.
+    bondStale: '',
+    staleTry: '',
     // Finished prepareKeys() stages (hex), kept across page restarts.
     pendingKeys: null,
     // Prepared ECDSA nonce { r, kInv } (hex) for the certificate step; used once.
@@ -1094,12 +1105,31 @@ function emptyDexcomState() {
 
 /**
  * Lift the Dexcom pauses (rejected pairing code, rejected key in Primary
- * mode). The user asked for another try with Connect or Sync.
+ * mode, refused slot, lost Bluetooth bond). The user asked for another try
+ * with Connect or Sync. A lost bond cannot be used again, so its key and
+ * bond record go too and the next broadcast pairs from scratch.
  */
 export function clearDexcomPauses() {
   try {
-    const st = getDexcomState()
-    if (st.rejectedCode || st.keyRejected) saveDexcomState({ ...st, rejectedCode: '', keyRejected: '' })
+    let st = getDexcomState()
+    if (st.bondStale) {
+      // Connect: the user asked to try once anyway, over the old bond.
+      st = saveDexcomState({ ...st, bondStale: '', staleTry: st.bondStale })
+    }
+    if (st.bondLost) {
+      // The pairing that follows is the user's choice: allowed once even
+      // over the watch's old bond (staleTry).
+      const mac = String(st.mac || '').trim().toLowerCase()
+      saveDexcomState({ ...st, rejectedCode: '', keyRejected: '', slotRefused: '', bondLost: '', keyHex: '', owned: false, noData: 0, staleTry: mac })
+      clearWatchBond()
+      try {
+        trace('dex key dropped: bond lost')
+      } catch (e) {}
+      return
+    }
+    if (st.rejectedCode || st.keyRejected || st.slotRefused) {
+      saveDexcomState({ ...st, rejectedCode: '', keyRejected: '', slotRefused: '' })
+    }
   } catch (e) {}
 }
 
@@ -1134,34 +1164,62 @@ export function clearDexcomState() {
  */
 function readBondFile() {
   const raw = readTextFile(DEXCOM_BOND_FILE)
-  if (!raw) return { bond: null, retiredMacs: [] }
+  if (!raw) return { bond: null, retiredMacs: [], bondedMacs: [] }
   try {
     const o = JSON.parse(raw) || {}
     // An earlier layout held the record itself.
     const bond = o.bond !== undefined ? o.bond : o.mac ? o : null
+    const good = bond && bond.mac ? bond : null
     const retiredMacs = Array.isArray(o.retiredMacs) ? o.retiredMacs.map(String) : []
-    return { bond: bond && bond.mac ? bond : null, retiredMacs: retiredMacs }
+    // Files from before bondedMacs: the record's own address was bonded.
+    const bondedMacs = Array.isArray(o.bondedMacs) ? o.bondedMacs.map(String) : good ? [String(good.mac).toLowerCase()] : []
+    return { bond: good, retiredMacs: retiredMacs, bondedMacs: bondedMacs }
   } catch (e) {
-    return { bond: null, retiredMacs: [] }
+    return { bond: null, retiredMacs: [], bondedMacs: [] }
   }
 }
 
 function writeBondFile(file) {
-  writeTextFile(DEXCOM_BOND_FILE, JSON.stringify({ bond: file.bond || null, retiredMacs: file.retiredMacs || [] }))
+  writeTextFile(
+    DEXCOM_BOND_FILE,
+    JSON.stringify({ bond: file.bond || null, retiredMacs: file.retiredMacs || [], bondedMacs: file.bondedMacs || [] })
+  )
 }
 
 export function getWatchBond() {
   return readBondFile().bond
 }
 
+/** Addresses the watch has made a Bluetooth bond with (lower case). */
+export function getBondedMacs() {
+  return readBondFile().bondedMacs
+}
+
+/**
+ * Saves the bond record. The watch keeps every bond it ever made (Zepp OS
+ * cannot remove one), so bondedMacs remembers the addresses. A record for
+ * an address the watch had already bonded is marked overOld: the pairing
+ * ran over an old watch bond, which (20:26 → 20:41) does not hold on later
+ * connections. Only a factory reset clears it, and with it this file.
+ */
 export function saveWatchBond(bond) {
   const file = readBondFile()
-  writeBondFile({ bond: bond && bond.mac ? bond : null, retiredMacs: file.retiredMacs })
+  if (!(bond && bond.mac)) {
+    writeBondFile({ ...file, bond: null })
+    return
+  }
+  const mac = String(bond.mac).toLowerCase()
+  const prev = file.bond
+  const same = prev && String(prev.mac).toLowerCase() === mac && prev.keyHex === bond.keyHex
+  const overOld = same ? !!prev.overOld : file.bondedMacs.indexOf(mac) >= 0
+  const bondedMacs = file.bondedMacs.filter((x) => x !== mac)
+  bondedMacs.push(mac)
+  writeBondFile({ ...file, bond: { ...bond, overOld: overOld }, bondedMacs: bondedMacs.slice(-RETIRED_MAX) })
 }
 
 export function clearWatchBond() {
   const file = readBondFile()
-  writeBondFile({ bond: null, retiredMacs: file.retiredMacs })
+  writeBondFile({ ...file, bond: null })
 }
 
 /**
@@ -1179,7 +1237,7 @@ function retireMac(mac) {
   const file = readBondFile()
   const list = file.retiredMacs.filter((x) => String(x).toLowerCase() !== m)
   list.push(m)
-  writeBondFile({ bond: file.bond, retiredMacs: list.slice(-RETIRED_MAX) })
+  writeBondFile({ ...file, retiredMacs: list.slice(-RETIRED_MAX) })
 }
 
 const RETIRED_MAX = 3

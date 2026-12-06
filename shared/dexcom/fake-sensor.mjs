@@ -195,9 +195,23 @@ export async function fakeSensor(opts) {
       entry(slot).bonded = true
       push('3535', [0x08, 0x01])
     },
-    onWrite(id, bytes) {
+    /** Chunks on 3538 written without response so far (loseFast counts them). */
+    fastChunks: 0,
+    onWrite(id, bytes, noResponse) {
       log.push(id + ' ' + hexs(bytes))
-      if (o.silent) return
+      if (o.silent || s.hungUp) return
+      // loseFast = N: the Nth chunk written without response never arrives
+      // (o.loseFast is cleared after, so one loss per setting).
+      if (id === '3538' && noResponse) {
+        s.fastChunks++
+        if (o.loseFast && s.fastChunks === o.loseFast) {
+          // loseAlways: every chunk from here is lost (a dead radio).
+          if (!o.loseAlways) o.loseFast = 0
+          else o.loseFast++
+          s.lostChunks = (s.lostChunks || 0) + 1
+          return false
+        }
+      }
       const copy = Uint8Array.from(bytes)
       chain = chain.then(() => {
         if (id === '3538') return inboundBytes(copy)
@@ -235,8 +249,33 @@ export async function fakeSensor(opts) {
       s.signatureOk = await ecdsaVerify(appPub, popChallenge, got)
     }
   }
+  /** Our packet for the current phase is short (a lost chunk) or did not verify. */
+  function packetBroken() {
+    return (inboundWant > 0 && joinPackets(inbound).length < inboundWant) || !s.proofsOk
+  }
+  /** The live ONE+ hangs up on a bad round 3 (20:01, 21:38). */
+  function hangUp() {
+    s.hungUp = true
+    if (o.onHangUp) o.onHangUp()
+  }
   async function auth(bytes) {
     const op = bytes[0]
+    // A refused round packet: the next round command gets 0A 03 and nothing
+    // more (19:44, 21:39); after round 3 the 02 makes it hang up.
+    if ((op === 0x0a && bytes[1] > 0) || (op === 0x02 && phase === 2)) {
+      if (packetBroken()) {
+        inbound = []
+        inboundWant = 0
+        if (op === 0x02) {
+          phase = -1
+          hangUp()
+          return
+        }
+        push('3535', [0x0a, 0x03, bytes[1]])
+        return
+      }
+      if (op === 0x02) phase = -1
+    }
     if (op === 0x0a) {
       phase = bytes[1]
       inboundWant = 160

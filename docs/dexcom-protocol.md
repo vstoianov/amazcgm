@@ -101,6 +101,40 @@ If step 5 says authenticated but not bonded:
 2. `0C` + 16 random bytes. The sensor sends 64 bytes on `3538`, then notifies `0C 00` + 16 bytes. The watch signs bytes `[2, 18)` of that notification with SHA-256-with-ECDSA and the app private key, and sends the raw `r || s` (64 bytes) on `3538`.
 3. `0D 00 02` (reply `0D …`), then `06 19` and `mstPair`. The `06` reply decides: `06 01` finishes the pairing. `06 00`, or no reply, is the older path: bond `07`, and the sensor notifies `07 00` and `08 01`. The watch waits for each reply for a few seconds and logs what it got.
 
+**A refused round packet (`0a03`, or a hang-up after round 3).** About one pairing in five ended in `link lost` at the same two points:
+
+| Log | What happened |
+|---|---|
+| `tx 0a01` → `rx 0a03` (19:44, 23:00, 10:56), `tx 0a02` → `rx 0a03` (21:39) | The sensor refused the round packet we had just written (round 1, round 2). It sent nothing more and hung up about 5 s later |
+| our round 3 → `tx 02` → link down about 150 ms later (20:01, 21:38) | The sensor refused round 3 |
+
+- **Not the timing:** the pairings that worked had the same timings (1.1–1.7 s from the sensor's last packet to our `02`).
+- **Not the maths:** 300 random pairings, 900 packets, all verify with the same code.
+- **The writes:** each packet goes as 8 chunks of 20 bytes on 3538, written without response. One lost chunk breaks the packet, and nothing reports it.
+
+So:
+- **`0a03` at once.** While waiting for a round, a `0A` with a status other than `00` ends the pairing at once: `pake round N refused 0a03`, code `pakeref`.
+- **Round-3 hang-up.** A link drop within 2 s after our round 3 is logged as `pake round 3 refused (link down after r3)`, also `pakeref`.
+- **Retry.** On `pakeref` the client pairs again 15 s later, then at the next broadcast.
+- **3538 takes no writes with response.** An earlier build tried them after a refusal ("acked" mode). At 22:29, on a freshly reset watch, every chunk came back `write status 3538 -1` and the round was refused; 3535 accepts writes with response in the same connection. The mode is removed.
+- **The packets are fine; chunks get lost.** At 22:28 the round-1 packet was refused, and at 22:30 the same packet, byte for byte (keys are kept until round 3 is written), was accepted. 150 phone-built and 300 watch-built key sets all verify.
+- **Zepp OS confirms each chunk it sends.** A write without response gets a write-complete callback when it goes out, and a missing callback is a lost chunk:
+
+| Time | Packet | completes | Sensor |
+|---|---|---|---|
+| 22:48 | r1, r2 | 8, 8 | accepted |
+| 22:48 | r3 | 7 | hung up 170 ms after `02` |
+| 22:50, 22:52 | r1 | 7 | `0a03` |
+
+  - Every lost chunk still returned success (`refused 0`), and a 70 ms gap didn't prevent the losses.
+  - The certificates (25 and 22 chunks) were refused the same way (22:42 `cert 2 refused 0f`, 22:46 `cert 1 refused 0f`).
+- **Flow control, as Android paces writes.** `writeChunks` sends a chunk with `io.writeChunk`, which waits up to 400 ms (`CHUNK_CONFIRM_MS`) for its callback before the next chunk goes.
+  - A chunk without a callback is sent again, 3 tries in all (`CHUNK_TRIES`).
+  - After that the packet is given up (`<label> chunk N not sent`, `pakeref`) and the client retries 15 s later.
+  - This applies to r1, r2, r3, both certificates and the signature.
+- **One line per packet:** `r1 out 8, completes 8, resent N, refused M`.
+- **Not new since 7c920c3.** That commit wrote chunks the same way (without response, 40 ms apart, unconfirmed), and the write path in `lib/ble-master.js` hasn't changed since. It lost fewer chunks before the factory reset only because the radio was quieter.
+
 **Pairing needs the phone.** Round 3 and the key come from the phone (`DEX_SOLVE`); without it the watch needs about 37 s and the sensor hangs up after about 5 s. A pairing therefore starts only when the phone answers: a `DEX_PING` before the scan (else no scan, status **Open the Zepp app on the phone to pair**, retry in 30 s, code `nophone`), and at `found` a phone reply within the last 30 s (else `phone silent Ns, advert skipped`). `shake timeout` in the log means the watch cannot reach the Zepp app at all (Send log fails the same way). Reconnects with a stored key do not need the phone.
 
 **Reconnect** (stored key **with a bond record**, see below): login (`02`…`05`). `bond 1` → 3534; if refused, `mstPair` once (`mstPair true (3534 refused)`) and retry. `bond 2` → `mstPair` once (`mstPair true (reconnect)`), a vibration and **Accept the pairing request now**, up to 2 s for the popup; while it is open nothing is written (`popup shown`, `popup closed`), then 1.5 s for the pairing. Then the 3534 CCCD, retried every 3 s for about 20 s (never while a popup is open), then `4E`. No certificates and no `07`: after a stored-key login the sensor refused the certificates in 6 of 8 tries (`0b0f`), and without them it refuses `07` (`07 0f`). Only `auth 0` or `bond 3` deletes a key.
@@ -109,11 +143,11 @@ If step 5 says authenticated but not bonded:
 
 **What went wrong before (reading all logs).** The first pairing (19:45) made a bond and read glucose. The first reconnect called `mstPair`, then wrongly repeated certificates and `07`, waited for a new `08 01`, and deleted the key without ever trying 3534. The watch then paired from scratch several times. A new pairing very likely makes the sensor drop its old bond while the watch keeps its own; from then on `mstPair` hangs, 3534 fails, and a cut-off pairing brings up the popup. So the simple reconnect has not run yet on a bond both sides share.
 
-**A new key counts only once the sensor owns it.** At 23:34 a J-PAKE key was accepted in its own session (`auth 1`), its certificates were refused (`cert 1 refused 0f`), and at the next login the sensor refused it (`auth 0 bond 1`, `token echo differs`) while the earlier key from 23:17 (clean certificates, `0D 00`) would still have worked. So `pair()` keeps a new key in memory (`key accepted, not yet owned`) and stores it only on `0D 00`, `06 01` or `08 01` (`key stored`). A pairing that fails before that stores nothing and the next broadcast pairs again. Keys are never dropped for missing glucose: after 3 logins without glucose (`no data after login N`) the status says **Accept the pairing request on the watch when it appears**. (An earlier build re-paired after 3 misses; that replaced the good 23:17 key with one that never became valid.) Keys from builds before `PAIR_GEN = 2` are dropped once.
+**A new key counts only once the sensor owns it.** At 23:34 a J-PAKE key was accepted in its own session (`auth 1`), its certificates were refused (`cert 1 refused 0f`), and at the next login the sensor refused it (`auth 0 bond 1`, `token echo differs`) while the earlier key from 23:17 (clean certificates, `0D 00`) would still have worked. So `pair()` keeps a new key in memory (`key accepted, not yet owned`) and stores it only on `0D 00`, `06 01` or `08 01` (`key stored`). A pairing that fails before that stores nothing and the next broadcast pairs again. Keys are never dropped for missing glucose (`no data after login N`). Two logins in a row where `mstPair` never got 3534 switched on pause the watch with **Bluetooth bond lost** (see "A bond that holds for one session only" below). An earlier build told the user to accept the popup instead, but that popup comes after the sensor has hung up. (An earlier build re-paired after 3 misses; that replaced the good 23:17 key with one that never became valid.) Keys from builds before `PAIR_GEN = 2` are dropped once.
 
 **Pauses.** A rejected pairing code, or a rejected key in Primary mode, pauses the watch. **Connect** and every finished **Sync** (also "up to date") lift the pause (`clearDexcomPauses` in `shared/session.js`).
 
-**`07` needs the certificates.** The sensor answers `07` with `07 0f` unless the certificate exchange succeeded in the same connection. A status byte `0f` anywhere (`0b0f`, `0c0f`, `070f`) reads as "not allowed in this state". The exchange stops at the first status other than `00` (`cert 1 refused 0f`, code `cert`), and no `07` follows. The BLE library counts writes the stack refused (`tx 3538 dropped N`).
+**`07` needs the certificates.** The sensor answers `07` with `07 0f` unless the certificate exchange succeeded in the same connection. A status byte `0f` anywhere (`0b0f`, `0c0f`, `070f`) reads as "not allowed in this state". The exchange stops at the first status other than `00` (`cert 1 refused 0f`, code `cert`), and no `07` follows. The BLE library counts writes the stack refused (`refused N` in the per-packet line).
 
 **The pairing popup.** Zepp OS asks "pair with DX02ZB?" when a pending pairing is cut off (the app paused 50 ms after each `link down` that followed `mstPair`), or on a second `mstPair` while one is pending.
 
@@ -143,6 +177,55 @@ So the sensor needs the OS pairing already under way when it gets `07`. `bondLin
 
 A watch restart does not clear the bond, the watch has no paired-device list, and Zepp OS has no unpair call (only `mstPair`). Android apps can remove a bond and create a new one; Zepp OS cannot. So accepting the popup while the sensor still waits is the only way to replace the bond.
 
+**Why Android clients don't hit this.**
+- xDrip+ removes the phone's old bond before every new bonding: `Ob1G5CollectionService.unBond()` calls `BluetoothDevice.removeBond` by reflection, and only then `createBond()`.
+- The published Zepp OS BLE API (`@zos/ble`) has `mstPair` and no call to unpair, forget a device, read the pairing state or answer the pairing prompt.
+- So on the watch, every pairing after the first runs over the old key.
+
+| Pairing over an old watch bond | Result |
+|---|---|
+| 19:56, 19:59, 21:08, 23:17 | `07` unanswered |
+| 23:55, 10:58 | popup accepted, no `08 01` |
+| 20:26 (Connect) | one reading, then every reconnect refused |
+| next day (Connect, popup accepted) | link lost |
+| 19:45 (first ever), 12:47 (after a factory reset) | bonded, readings, and the reconnect (12:51) works |
+
+**The client now refuses to pair over an old bond.**
+- **Before a pairing:** a pairing without a key, for an address in `bondedMacs`, stops before the scan. It logs `old watch bond for <mac>: pairing would fail`, stores `bondStale = <mac>` and shows **Watch keeps an old Bluetooth bond / Factory reset the watch to pair**. There is no phone solve, no J-PAKE and no popup.
+- **One try with Connect:** Connect (`clearDexcomPauses`) allows one try (`staleTry`), and so does Connect from **Bluetooth bond lost**. That try shows no vibration and no **Accept the pairing request now**.
+- **A failed try:** if the try asked the OS to bond and never got 3534 switched on, the pause comes back (`pairing could not bond`).
+- **Reset:** a reading clears `staleTry`, and a factory reset clears `bondedMacs`.
+- **Per address:** the bond and this check belong to one sensor address. A new sensor has a new address with no bond on the watch, so it pairs on the clean path (as at 19:45 and 12:47) and is never blocked. A reset is needed only to re-pair the same sensor after something else paired with it. Whether Zepp OS limits how many old bonds it stores (one per 10-day sensor) is not known yet. A limit would show as a new sensor failing on the clean path.
+
+**A bond that holds for one session only (20:26 → 21:07).**
+- At 13:56 the Dexcom app took slot 02 back and the sensor dropped the watch's bond.
+- After the Dexcom app was removed, **Connect** paired again on the same watch, still holding its 12:47 bond. That session read glucose.
+- Every reconnect after it failed the same way, 12 times:
+
+```
+auth 1 bond 2                 key accepted
+mstPair true (reconnect)
+cccd 3534 0200 st -1          +5 s and +8 s: the link is not encrypted
+link down +12s
+ui pause                      40–100 ms after link down: the "pair?" popup
+```
+
+- At 12:51, on a factory-reset watch, the same reconnect had 3534 on 2 s after `mstPair`, then glucose.
+- So a pairing over an old watch bond encrypts its own session, but the bond doesn't hold: later connections use the watch's old key.
+- The popup comes only after the sensor has hung up. Accepting it can't bond anything, and it can start a system pairing attempt that clashes with the next connect: `connect timeout` 44 s after one was accepted.
+- No app can accept the popup: Zepp OS gives apps only `mstPair`, and the popup is a system dialog shown while the app is paused.
+
+What the client does:
+- **Bond miss.** A stored-key login (`auth 1`) where `mstPair` was asked (bond 2, or bond 1 after a refused 3534) and 3534 never switched on counts as a bond miss.
+- **Pause after 2 in a row.** It logs `bond mismatch: 3534 never on after mstPair`, stores `bondLost = '<code>:<slot>'` and pauses: no more `mstPair` and no more late popups. The key is kept until Connect.
+- **Status texts:**
+  - **Bluetooth bond lost / Tap Connect to pair again**
+  - **Watch keeps an old Bluetooth bond / Factory reset the watch to pair**, when the bond record is `overOld`
+- **`overOld`.** The bond file keeps `bondedMacs`, the addresses the watch has ever bonded (Zepp OS keeps every bond). A new bond record for an address already in that list is marked `overOld`. A factory reset wipes the file. Files from before this change count their record's own address as bonded.
+- **Connect from this pause.** `clearDexcomPauses` drops the key and the bond record (`key dropped: bond lost`), and the next broadcast pairs from scratch.
+- **A pause less than 3 s after the link dropped** is logged as `popup after link down +Nms`. It isn't taken for a popup of a bond step.
+- **Page closed while paused.** `detach()` and `rearmWatchdog()` clear the popup flag. A page closed while paused never sends its resume, and the adopted client used to wait up to 60 s for a "popup" without writing while the sensor hung up.
+
 **Without `bondFirst`** (kept for the popup tests only; it fails on the live sensor, see the table above): `06 19`; on `06 01` done (with `mstPair`). Else `07` first (`07 0f` → `bond refused`, return at once). On `07 00`: `mstPair`, a vibration and **Accept the pairing request now**. Then, in 250 ms steps for up to 2 s, `08 01` or the popup. If the popup came up, no further `mstPair` and no writes: the wait for `08 01` pauses while it is open and runs 15 s more after it closes. Only without a popup is `mstPair` called a second time after 2 s. Otherwise `08 01` is waited for until the link drops or about 20 s after `07`. Logged: `bond 07 → 0700`, `mstPair true +Nms`, `popup shown +Nms`, `popup closed +Nms`, `mstPair true again +Nms`, `bond reply 0801` with `bond 08 after N ms`, `no bond reply`, or `link down while waiting for 08 01`.
 
 **The race (23:55).** `07 00`, `mstPair` at +149 ms, the popup 210 ms later, the user accepted after 1.4 s, and 0.2 s after that the previous build called `mstPair` again on a fixed timer. That cancelled the pairing the user had just accepted: no `08 01`, no glucose. The popup pauses the app page (`onPause`) and its dismissal resumes it (`onResume`, logged `ui resume`); the page passes this to the client (`uiPaused`), and the bond steps wait for the user instead of racing them. The screen is held on during Dexcom work, so on this path a pause means the popup.
@@ -168,7 +251,16 @@ A new scan with a different code or serial (`sameSensor` false in `applyDexcomSc
 
 The J-PAKE proofs do not depend on the code, so a wrong code passes all three rounds. It shows up as `auth == 0` in the first challenge with the new key. The client reports that as a rejected pairing code. After 3 in a row it stops, shows **Pairing code rejected**, and stores the code as `rejectedCode`. It tries again when a scan JSON with a different code arrives (which wipes the state) or when `rescanApplied()` runs.
 
-A stored key the sensor no longer accepts (`auth == 0`, or `bond == 3`) is deleted. In Coexistence the next advert pairs again with keys built before connecting. In Primary the watch stops instead and shows **Key rejected (Primary)**: in the phone slot this usually means the Dexcom app paired again, and pairing back would take the slot from it. A new Sync starts again. A timeout keeps the key. The key is a function of the pairing code and the ephemeral keys of that handshake, not of the phone, so a key made on the watch is the one later connections use.
+A stored key the sensor no longer accepts (`auth == 0`, or `bond == 3`) is deleted. In Coexistence the next advert pairs again with keys built before connecting. In Primary the watch stops instead and shows **Key rejected (Primary)**: in the phone slot this usually means the Dexcom app paired again, and pairing back would take the slot from it. A new Sync starts again. A timeout keeps the key.
+
+**A refused slot is not a wrong key.** In the `03` challenge the sensor hashes our token with its own key, so a matching echo proves that both sides hold the same key. From 18:56 to 19:31 three new pairings on slot 02 (Primary) all got `05 00 02`, with a matching echo every time. The code and the J-PAKE maths were right (about 12 pairings before had got `auth 1`), and the sensor refused the slot. The Dexcom app on the iPhone was set up for the sensor and had taken slot 02 back around 13:56. Closing the app doesn't stop that, and turning its Bluetooth off afterwards didn't free the slot. The only earlier `token echo differs` (23:35 the day before) was a real wrong key.
+
+So `challengeAuth` throws `slot` instead of `key` when the echo matched. It logs the refusal in full, e.g. `auth 0 bond 2 (050002, key matches)`. On `slot` the client:
+- keeps the stored key (it is right)
+- stores `slotRefused = '<code>:<slot>'` and pauses at once, with no 3 retries, because retrying only made the sensor hang up (`link down +0s`)
+- shows **Phone slot taken (Dexcom app?) / Use Coexistence, then Sync** in Primary, or **Watch slot taken by another device** in Coexistence
+
+Connect and Sync lift the pause (`clearDexcomPauses`). Each pause reason is logged once as `paused: <text>`. The key is a function of the pairing code and the ephemeral keys of that handshake, not of the phone, so a key made on the watch is the one later connections use.
 
 ## Glucose and backfill
 
@@ -216,6 +308,14 @@ Now `detach()` marks the client orphaned (`page closed during session` if busy),
 - it always rebuilds the minute tick
 - it restarts a session that was in flight (`held session cut by page close, restarting`)
 - it re-arms the sleep timer for the same time (`held timer rearmed`, or `held timer late, running now`)
+- it replaces the `BLEMaster` object (`BLE rebuilt (adopt)`)
+
+**The held BLEMaster object goes bad.** From 14:18 every attempt ended 0.09 s after it started with `scan failed`, for 2.5 hours, after every relaunch of the held client. The radio never scanned. A fresh app start (16:57) scanned normally. The Libre client knows this ("The parked BLEMaster's startScan throws. Rebuild first, then scan.") and creates a new object in `rebootBle`. The Dexcom client now does the same:
+- on adoption by a new page, as above
+- when `startScan` throws or returns false: it logs `scan threw: <message>` or `scan refused`, logs `BLE rebuilt (scan)`, and scans once more in the same session. If the old object cannot stop its scan, `BLEMaster.StopScanNative()` stops it natively.
+- after 3 sessions in a row whose scan could not start even on a new object, the status says **Bluetooth scan unavailable** and the page shows its Bluetooth-stuck notice once. Retries continue.
+
+No link is up when the object is replaced. The bond lives in the watch's Bluetooth stack, so it survives.
 
 Elliptic-curve points are kept in Jacobian coordinates through each scalar multiplication, and proofs are checked with one combined multiply (Shamir's trick). One multiply takes about 1 ms on a desktop, down from 12 ms.
 

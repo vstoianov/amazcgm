@@ -5,7 +5,11 @@
  *   write(id, bytes, noResponse)  id is '3534' | '3535' | '3536' | '3538'
  *   expect(id, pred, ms)          next notification on id matching pred;
  *                                 throws an error with code 'timeout' or 'stopped'
- *   collect(id, total, ms)        `total` bytes from id, joined
+ *   collect(id, total, ms, stopOn) `total` bytes from id, joined. stopOn
+ *                                 { id, pred, error(b) }: a notification on
+ *                                 stopOn.id matching pred throws error(b)
+ *   dropped()                     optional, writes the stack refused since
+ *                                 the last call
  *   drain(id)                     every queued notification on id
  *   clear()                       drop every queued notification
  *   sleep(ms)
@@ -19,8 +23,14 @@
  *   pake     a J-PAKE proof from the sensor did not verify
  *   code     a fresh J-PAKE key was rejected: the pairing code is wrong
  *   key      the sensor did not accept the key (05 with authenticated 0)
+ *   slot     05 with authenticated 0, but the sensor has the same key (its
+ *            token echo matched): the slot is refused, e.g. taken by the
+ *            Dexcom app. Pairing again does not help.
  *   unbond   the sensor asks for the keys to be thrown away (bond byte 3)
  *   cert     the sensor refused a certificate step (status byte not 00)
+ *   pakeref  the sensor refused the J-PAKE packet we had just written:
+ *            0A 03 to the next round command, or the link dropped right
+ *            after our round 3. A packet with a lost chunk looks like that.
  */
 
 import { fromBytes, fromHex, pauseStats, pointFrom32, to32, uncompressed } from './p256.js'
@@ -81,13 +91,68 @@ export function randomBytes(n) {
   return out
 }
 
-export async function writeChunks(io, bytes) {
+/**
+ * A long payload on 3538 in 20-byte chunks, written without response: the
+ * sensor refuses writes with response there (22:29, `write status 3538 -1`
+ * on every chunk, round refused). One lost chunk breaks the packet: the
+ * sensor answers 0A 03 or hangs up.
+ *
+ * Zepp OS fires a write-complete callback for each chunk that goes out, and
+ * a missing one is a lost chunk (22:48–22:52: completes 8 → accepted, 7 →
+ * refused, 5 of 5). So with io.writeChunk each chunk waits for its callback
+ * (CHUNK_CONFIRM_MS) before the next, as Android paces writes; a chunk
+ * without one is sent again, CHUNK_TRIES in all, and then the packet is
+ * given up (pakeref: the sensor would refuse it). Without io.writeChunk the
+ * chunks go CHUNK_GAP_MS apart. One line per packet:
+ *   <label> out <chunks>, completes <N>, resent <N>, refused <N>
+ */
+export async function writeChunks(io, bytes, label) {
+  const name = label || '3538'
   const parts = splitPackets(bytes, 20)
+  if (io.completes) io.completes()
+  let resent = 0
   for (let i = 0; i < parts.length; i++) {
-    io.write('3538', parts[i], true)
-    await io.sleep(40)
+    if (!io.writeChunk) {
+      io.write('3538', parts[i], true)
+      await io.sleep(CHUNK_GAP_MS)
+      continue
+    }
+    let ok = await io.writeChunk('3538', parts[i], CHUNK_CONFIRM_MS)
+    for (let t = 1; !ok && t < CHUNK_TRIES; t++) {
+      resent++
+      ok = await io.writeChunk('3538', parts[i], CHUNK_CONFIRM_MS)
+    }
+    if (!ok) {
+      io.log(name + ' chunk ' + (i + 1) + ' not sent')
+      throw flowError('pakeref', name + ' chunk ' + (i + 1) + ' not sent')
+    }
+    await io.sleep(CHUNK_SETTLE_MS)
   }
+  if (!io.writeChunk) await io.sleep(80)
+  const done = io.completes ? io.completes() : '?'
+  const refused = io.dropped ? io.dropped() : 0
+  io.log(name + ' out ' + parts.length + ', completes ' + done + ', resent ' + resent + ', refused ' + refused)
 }
+
+/** Gap between 3538 chunks when completions cannot be awaited. */
+export const CHUNK_GAP_MS = 70
+/** Wait for one chunk's write-complete callback before sending it again. */
+export const CHUNK_CONFIRM_MS = 400
+/** Sends of one chunk before the packet is given up. */
+export const CHUNK_TRIES = 3
+/** Gap after a confirmed chunk. */
+const CHUNK_SETTLE_MS = 10
+
+/** The sensor refused the packet we wrote before this round command. */
+function refusedRound(io, round, why) {
+  io.log('pake round ' + round + ' refused ' + why)
+  const e = flowError('pakeref', 'round ' + round + ' refused')
+  e.round = round
+  return e
+}
+
+/** A link drop this soon after our round 3 is the sensor refusing it. */
+const R3_HANGUP_MS = 2000
 
 /** Wait for a reply that is nice to have. A timeout returns null. */
 async function soft(io, id, opcode, ms) {
@@ -214,15 +279,28 @@ async function timed(io, name, fn) {
 async function pakeRound(io, phase, outgoing, checkProofs) {
   io.clear()
   io.write('3535', pakeCommand(phase), false)
-  const incoming = parsePacket(await io.collect('3538', 160, 15000))
+  const incoming = parsePacket(await collectRound(io, phase))
   let ok = !!incoming
   if (ok && checkProofs) ok = await timed(io, 'check r' + (phase + 1), () => validateRound12(incoming, PARTY_SENSOR))
   if (!ok) {
     throw flowError('pake', 'round ' + (phase + 1) + ' rejected')
   }
-  await writeChunks(io, outgoing)
-  await io.sleep(80)
+  await writeChunks(io, outgoing, 'r' + (phase + 1))
   return incoming
+}
+
+/**
+ * The sensor's 160 bytes for round command `phase`. A 0A with a status
+ * other than 00 instead means it refused our packet from the round before
+ * (0a03 after 0a01: our round 1). Stop at once: it sends nothing more and
+ * hangs up about 5 s later.
+ */
+function collectRound(io, phase) {
+  return io.collect('3538', 160, 15000, {
+    id: '3535',
+    pred: (b) => b[0] === 0x0a && b.length >= 2 && b[1] !== 0,
+    error: (b) => refusedRound(io, phase, bytesToHex(b.subarray(0, 2)))
+  })
 }
 
 /** First 4 bytes of a sensor round, to see whether rounds repeat. */
@@ -279,7 +357,7 @@ export async function pakeRounds(io, keys, password, options) {
   io.log('rounds 1-2 ' + (Date.now() - started) + ' ms')
   io.clear()
   io.write('3535', pakeCommand(2), false)
-  const s3 = parsePacket(await io.collect('3538', 160, 15000))
+  const s3 = parsePacket(await collectRound(io, 2))
   if (!s3) throw flowError('pake', 'round 3 rejected')
   io.log('sensor rounds ' + fingerprint(s1) + ' ' + fingerprint(s2) + ' ' + fingerprint(s3))
   const solved = await solveElsewhere(io, opts.solve, keys, password, s1, s2, s3)
@@ -296,8 +374,7 @@ export async function pakeRounds(io, keys, password, options) {
     mine = (await timed(io, 'r3', () => round3(keys.a.pub, keys.b.priv, s1.pub, s2.pub, password, PARTY_CLIENT))).bytes
   }
   if (opts.onCommit) opts.onCommit()
-  await writeChunks(io, mine)
-  await io.sleep(80)
+  await writeChunks(io, mine, 'r3')
   if (!key) key = await timed(io, 'key', () => shortSharedKey(s3.pub, s2.pub, keys.b.priv, password))
   if (!key) throw flowError('pake', 'no key')
   return key
@@ -316,18 +393,30 @@ export async function challengeAuth(io, key, slot) {
   // A token echo that does not match is only logged: some firmware
   // differs here. The 05 status below decides whether the key is good.
   const echo = authHash(key, token)
+  let echoOk = true
   for (let i = 0; i < 8; i++) {
     if (echo[i] !== parsed.echo[i]) {
       io.log('token echo differs')
+      echoOk = false
       break
     }
   }
   io.write('3535', authReply(authHash(key, parsed.challenge)), false)
-  const status = parseAuthStatus(await io.expect('3535', (b) => b[0] === 0x05, 8000))
+  const reply = await io.expect('3535', (b) => b[0] === 0x05, 8000)
+  const status = parseAuthStatus(reply)
   if (!status) throw flowError('proto', 'bad auth status')
-  io.log('auth ' + (status.authenticated ? 1 : 0) + ' bond ' + status.bond)
+  let line = 'auth ' + (status.authenticated ? 1 : 0) + ' bond ' + status.bond
+  // A refusal in full, and whether the sensor hashed our token with our key.
+  if (!status.authenticated) line += ' (' + bytesToHex(reply) + ', key ' + (echoOk ? 'matches' : 'differs') + ')'
+  io.log(line)
   if (status.bond === 3) throw flowError('unbond', 'sensor dropped the bond')
-  if (!status.authenticated) throw flowError('key', 'key rejected')
+  if (!status.authenticated) {
+    // The sensor holds the same key (its token echo matched) and still says
+    // no: the slot is refused, not the key (18:56–19:31: the Dexcom app had
+    // taken slot 02 back). Pairing again cannot help.
+    if (echoOk) throw flowError('slot', 'slot refused')
+    throw flowError('key', 'key rejected')
+  }
   return status
 }
 
@@ -339,12 +428,18 @@ export async function challengeAuth(io, key, slot) {
  */
 export async function pair(io, password, keys, onKey, slot, options) {
   const key = await pakeRounds(io, keys, password, options)
+  const r3At = Date.now()
   let status
   try {
     status = await challengeAuth(io, key, slot)
   } catch (e) {
     if (e && e.code === 'key') {
       throw flowError('code', 'pairing code rejected')
+    }
+    // 20:01, 21:38: the link dropped about 150 ms after the 02 that follows
+    // our round 3. The sensor checks round 3 and hangs up on a bad one.
+    if (e && e.code === 'link' && Date.now() - r3At < R3_HANGUP_MS) {
+      throw refusedRound(io, 3, '(link down after r3)')
     }
     throw e
   }
@@ -413,8 +508,7 @@ export async function certificates(io, takeSign, options) {
         io.log('sensor cert ' + i + ' short')
       }
     }
-    await writeChunks(io, certs[i])
-    await io.sleep(80)
+    await writeChunks(io, certs[i], 'cert ' + i)
   }
   // Phase 2 has no payload. It closes the exchange before the proof.
   io.clear()
@@ -429,7 +523,7 @@ export async function certificates(io, takeSign, options) {
   if (challenge.length < 18) throw flowError('proto', 'short 0C')
   const pre = takeSign ? takeSign() : null
   const signature = await timed(io, pre ? 'sign prepared' : 'sign', () => signChallenge(fromBytes(appPrivateKey()), challenge, pre))
-  await writeChunks(io, signature)
+  await writeChunks(io, signature, 'sig')
   io.write('3535', challengeOut(), false)
   const out = await soft(io, '3535', 0x0d, 4000)
   if (!out) io.log('no 0D reply')

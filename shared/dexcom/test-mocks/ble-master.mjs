@@ -22,9 +22,23 @@ export class BLEMaster {
     this.sensor = null
     this.descSink = null
     this.cccdStatus = {}
+    this.forward = null
+    // 'throw' or 'refuse' makes startScan fail as a dead object's would.
+    this.scanMode = BLEMaster.scanModeAll || ''
+    // A client's first object is fresh; a later one (rebuildBle) takes over
+    // the fake sensor and the call log, so counts run on across a rebuild.
+    const prev = instances[instances.length - 1]
+    if (!BLEMaster.nextFresh && prev) {
+      this.calls = prev.calls
+      this.sensor = prev.sensor
+      this.cccdStatus = prev.cccdStatus
+      prev.forward = this
+    }
+    BLEMaster.nextFresh = false
     this.deliver = (id, bytes) => {
       setTimeout(() => {
-        if (this.connected && this.notify) this.notify(BASE.replace('XXXX', id), bytes, bytes.length)
+        const b = this.current()
+        if (b.connected && b.notify) b.notify(BASE.replace('XXXX', id), bytes, bytes.length)
       }, 0)
     }
     this.on = {
@@ -38,7 +52,15 @@ export class BLEMaster {
     this.write = {
       characteristic: (uuid, hex, noResponse) => {
         this.calls.push('write ' + tail(uuid) + ' ' + hex)
-        if (this.connected && this.sensor) this.sensor.onWrite(tail(uuid), fromHex(hex))
+        if (tail(uuid) === '3538') this.calls.push(noResponse ? 'chunk fast' : 'chunk acked')
+        let got = true
+        if (this.connected && this.sensor) got = this.sensor.onWrite(tail(uuid), fromHex(hex), !!noResponse) !== false
+        // Zepp OS confirms a 3538 chunk that went out; a lost one gets nothing.
+        if (tail(uuid) === '3538' && noResponse && got && this.connected) {
+          setTimeout(() => {
+            if (this.writeComplete) this.writeComplete(uuid, 0)
+          }, 1)
+        }
       },
       descriptor: (chara, desc, value) => {
         this.calls.push('cccd ' + tail(chara) + ' ' + value)
@@ -56,17 +78,32 @@ export class BLEMaster {
     }
     instances.push(this)
   }
+  /** The object that replaced this one, if the client rebuilt it. */
+  current() {
+    let b = this
+    while (b.forward) b = b.forward
+    return b
+  }
   count(name) {
     return this.calls.filter((c) => c === name).length
   }
+  static StopScanNative() {
+    const b = instances[instances.length - 1]
+    if (b) b.calls.push('stopScanNative')
+    return true
+  }
+  static SetDebugLevel() {}
   startScan(cb) {
     this.calls.push('startScan')
+    if (this.scanMode === 'throw') throw new TypeError('cannot read private field')
+    if (this.scanMode === 'refuse') return false
     this.scanCb = cb
     this.scanning = true
     return true
   }
   stopScan() {
     this.calls.push('stopScan')
+    if (this.scanMode === 'throw') throw new TypeError('cannot read private field')
     this.scanning = false
     this.scanCb = null
   }
