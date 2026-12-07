@@ -18,6 +18,7 @@ const { pauseSlice } = await import('./p256.js')
 const { handleAssist } = await import('./assist.js')
 const { lines: traceLines } = await import('./test-mocks/trace.mjs')
 const { Time } = await import('@zos/sensor')
+const { SCALE } = await import('./test-mocks/defer.mjs')
 
 let n = 0
 function check(name, cond) {
@@ -103,6 +104,12 @@ await advertiseAndSettle(t)
     at('tx 3535 0a00') >= 0 && at('rx 3538 160b') > at('tx 3535 0a00') && at('tx 3535 0a01') > at('rx 3538 160b') && at('tx 3535 0a02') > at('tx 3535 0a01')
   )
   check('auth replies logged', lines.some((l) => /^dex rx 3535 05/.test(l)))
+  // A clean watch (19:45, 12:47): 07 right after mstPair, no 3534 write in
+  // between (12:01: one there brought up the popup and no bond came).
+  check(
+    'clean watch: 07 right after mstPair, then 08 01',
+    at('mstPair true before 07') >= 0 && at('tx 3535 07') === at('mstPair true before 07') + 1 && at('bond reply 0801') > at('tx 3535 07') && !lines.some((l) => /3534 probe/.test(l))
+  )
 }
 check('first reading delivered', t.events.glucose.length === 1 && t.events.glucose[0].mgdl === 108)
 check('key stored', mock.state.keyHex === hexs(t.sensor.key))
@@ -193,14 +200,22 @@ t.client.stop()
 check('stop clears wanted', mock.wanted === false && !t.client.isWanted())
 
 // 7. Primary mode: the stored key from slot 03 is dropped and slot 02 is paired.
+// The watch's bond with this sensor (from the slot 03 pairing) still
+// encrypts the link: the 3534 probe finds it on and no 07 is sent.
 mock.phase = -1
 mock.state = { code: '1234', serial: '', slot: 3, keyHex: '11'.repeat(16), pairGen: 2 }
-t = await setup('1234', { code: '1234', egv: makeEgv({ txTime: 100, seq: 1, age: 1, glucose: 95 }) })
+t = await setup('1234', { code: '1234', sharedBond: true, egv: makeEgv({ txTime: 100, seq: 1, age: 1, glucose: 95 }) })
 mock.sensor = { sensorType: 769, code: '1234', serial: '', mode: 'primary' }
-t.client.connect()
-await advertiseAndSettle(t)
-check('mode change pairs again on slot 02', t.sensor.slot === 2 && mock.state.slot === 2 && mock.state.keyHex === hexs(t.sensor.key))
-check('primary reading delivered', t.events.glucose.length === 1)
+{
+  const from = traceLines.length
+  t.client.connect()
+  await advertiseAndSettle(t)
+  const tail = traceLines.slice(from)
+  check('mode change pairs again on slot 02', t.sensor.slot === 2 && mock.state.slot === 2 && mock.state.keyHex === hexs(t.sensor.key))
+  check('primary reading delivered', t.events.glucose.length === 1)
+  check('mode change keeps the watch bond: probe on, no 07', tail.includes('dex 3534 probe st 0') && tail.includes('dex bond kept') && !tail.some((l) => /^dex tx 3535 07/.test(l)) && !t.sensor.bondDropped)
+  check('kept bond is not marked old', mock.bond && mock.bond.overOld === false)
+}
 t.client.stop()
 
 // 8. Primary mode with a key the sensor rejects: pause, no automatic re-pair.
@@ -573,6 +588,32 @@ mock.phase = -1
   t.client.stop()
 }
 
+// 18g. 23:21–00:16: a client kept from a closed page stalled every queued
+// write for 5 s, so 3535 came on late and 3534 never in time. Such a
+// connection is logged as stalled and is no bond miss: two of them do not
+// pause with "Bluetooth bond lost".
+mock.phase = -1
+{
+  const key = new Uint8Array(16).fill(8)
+  mock.state = { code: '1234', serial: '', slot: 3, keyHex: hexs(key), owned: true, pairGen: 2 }
+  t = await setup('1234', { code: '1234', key, bonded: false, bondByte: 2, egv: makeEgv({ txTime: 3000, seq: 10, age: 5, glucose: 99 }) })
+  t.ble.cccdStatus['3534 0200'] = 5
+  // The mock's delay is real time; client timers run SCALE times faster.
+  // 3.3 s on the watch: after the 3 s CCCD wait, as at 23:21.
+  t.ble.cccdDelay['3535 0200'] = [3300 / SCALE, 3300 / SCALE]
+  const from = traceLines.length
+  t.client.connect()
+  await advertiseAndSettle(t)
+  t.client.kick()
+  await advertiseAndSettle(t)
+  const tail = traceLines.slice(from)
+  check('3535 confirmed late', tail.filter((l) => l === 'dex cccd 3535 late st 0').length === 2)
+  check('stall logged per connection', tail.filter((l) => l === 'dex ble queue stalled (late completions 1)').length === 2)
+  check('stalled logins: no bond miss, no pause', mock.state.noData === 2 && !mock.state.bondLost && !tail.includes('dex paused: Bluetooth bond lost'))
+  check('stalled logins: key kept, retry planned', mock.state.keyHex === hexs(key) && t.client.retryDueAt() > 0)
+  t.client.stop()
+}
+
 // 18b. bond 2 reconnect: mstPair, alert, and 3534 retried until the bond
 // (popup accepted) lets it through; glucose in the same connection.
 mock.phase = -1
@@ -753,7 +794,9 @@ mock.phase = -1
   const key = new Uint8Array(16).fill(14)
   mock.state = { code: '1234', serial: '', slot: 3, keyHex: hexs(key), owned: true, pairGen: 2 }
   t = await setup('1234', { code: '1234', needBondFirst: true, egv: makeEgv({ txTime: 3000, seq: 10, age: 5, glucose: 109 }) })
+  // The bond step failed: the watch never bonded this address.
   mock.bond = null
+  mock.bondedMacs = []
   const from = traceLines.length
   t.client.connect()
   await advertiseAndSettle(t)
@@ -1060,41 +1103,69 @@ mock.phase = -1
   t.client.stop()
 }
 
-// 41. The watch already bonded with this sensor (bondedMacs) and has no
-// key: Zepp OS cannot remove the old bond (xDrip+ removes it before every
-// new one), so a pairing ends in a late popup and "link lost". The watch
-// pauses before pairing, with no scan, no J-PAKE and no popup.
+// 41. The watch already bonded with this sensor (bondedMacs), has no key,
+// and the sensor dropped its copy (stale). The pairing runs; the 3534 probe
+// after mstPair stays shut, so no 07 is sent (it could only go unanswered),
+// and the watch pauses: only a factory reset clears the watch's old key.
 mock.phase = -1
 {
   mock.state = { code: '1234', serial: '', slot: 3, keyHex: '', pairGen: 2, mac: 'AA:BB:CC:DD:EE:FF' }
   let attention = 0
-  t = await setup('1234', { code: '1234', egv: makeEgv({ txTime: 3000, seq: 10, age: 5, glucose: 123 }) }, null, { onAttention: () => attention++ })
+  t = await setup('1234', { code: '1234', staleBond: true, egv: makeEgv({ txTime: 3000, seq: 10, age: 5, glucose: 123 }) }, null, { onAttention: () => attention++ })
   mock.bondedMacs = ['aa:bb:cc:dd:ee:ff']
   const from = traceLines.length
   t.client.connect()
-  await until(() => !t.client.isBusy() && mock.state.bondStale)
-  await wait(100)
+  await advertiseAndSettle(t)
   const tail = traceLines.slice(from)
-  check('old watch bond: paused before pairing', mock.state.bondStale === 'aa:bb:cc:dd:ee:ff' && tail.includes('dex old watch bond for aa:bb:cc:dd:ee:ff: pairing would fail'))
-  check('no scan, no J-PAKE, no mstPair', !t.ble.calls.includes('startScan') && !t.ble.calls.includes('write 3535 0a00') && t.ble.count('pair') === 0)
+  check('old watch bond: the pairing runs', tail.includes('dex tx 3535 0a00') && tail.includes('dex mstPair true before 07'))
+  check('stale bond: probe shut, no 07', tail.includes('dex 3534 probe st 5') && !t.ble.calls.some((c) => c.startsWith('write 3535 07')))
+  check('stale bond: paused after the try', mock.state.bondStale === 'aa:bb:cc:dd:ee:ff' && tail.includes('dex old watch bond for aa:bb:cc:dd:ee:ff: pairing could not bond'))
   check('told: factory reset', t.events.status.some((x) => x === 'Watch keeps an old Bluetooth bond\nFactory reset the watch to pair') && t.client.retryDueAt() === 0)
+  check('no vibration or accept-now over the old bond', attention === 0 && !t.events.status.includes('Accept the pairing request now'))
 
-  // 41b. Connect allows one try. Over the old bond 07 gets no reply and
-  // 3534 stays shut: the pause comes back, without a vibration on the way.
-  t.sensor.set({ staleBond: true })
-  t.ble.cccdStatus['3534 0200'] = 5
+  // 41b. Connect allows one more try; it ends the same way.
   clearDexcomPauses()
   check('Connect allows one try', !mock.state.bondStale && mock.state.staleTry === 'aa:bb:cc:dd:ee:ff')
-  const from2 = traceLines.length
   t.client.kick()
+  await advertiseAndSettle(t)
+  check('failed try: pause back', mock.state.bondStale === 'aa:bb:cc:dd:ee:ff' && !mock.state.staleTry)
+  t.client.stop()
+}
+
+// 41c. After a factory reset (12:01): empty store, a clean watch. No 3534
+// probe: mstPair, 07 at once, 07 00, 08 01, glucose. Nothing is marked.
+mock.phase = -1
+{
+  mock.state = { code: '1234', serial: '', slot: 2 }
+  t = await setup('1234', { code: '1234', needBondFirst: true, egv: makeEgv({ txTime: 3000, seq: 10, age: 5, glucose: 101 }) })
+  mock.sensor = { sensorType: 769, code: '1234', serial: '', mode: 'primary' }
+  const from = traceLines.length
+  t.client.connect()
+  await advertiseAndSettle(t)
+  const tail = traceLines.slice(from)
+  check('factory reset: no probe, 07 after mstPair, bonded', !tail.some((l) => /3534 probe/.test(l)) && tail.indexOf('dex tx 3535 07') === tail.indexOf('dex mstPair true before 07') + 1 && tail.includes('dex bond reply 0801'))
+  check('factory reset: glucose, bond is new', t.events.glucose.length === 1 && mock.bond && mock.bond.overOld === false && !mock.state.bondStale)
+  t.client.stop()
+}
+
+// 41d. Empty store and a pairing that cannot bond (07 unanswered). On an
+// address with no record that is no proof of an old bond (12:01 was right
+// after a factory reset): no pause, nothing marked, the next broadcast tries.
+mock.phase = -1
+{
+  mock.state = { code: '1234', serial: '', slot: 2 }
+  t = await setup('1234', { code: '1234', staleBond: true, egv: makeEgv({ txTime: 3000, seq: 10, age: 5, glucose: 99 }) })
+  mock.sensor = { sensorType: 769, code: '1234', serial: '', mode: 'primary' }
+  t.ble.cccdStatus['3534 0200'] = [5, 5, 5, 5, 5, 5, 5, 5, 5, 5]
+  const from = traceLines.length
+  t.client.connect()
   await until(() => t.ble.scanning)
   t.ble.advertise(ADVERT)
   // The wait for 08 01 runs its full length here.
   await until(() => !t.client.isBusy() && !t.ble.scanning, 40000)
-  const tail2 = traceLines.slice(from2)
-  check('the try pairs over the old bond', tail2.includes('dex tx 3535 0a00') && tail2.includes('dex mstPair true before 07'))
-  check('failed try: pause back, try used up', mock.state.bondStale === 'aa:bb:cc:dd:ee:ff' && !mock.state.staleTry && tail2.includes('dex old watch bond for aa:bb:cc:dd:ee:ff: pairing could not bond'))
-  check('no vibration or accept-now over the old bond', attention === 0 && !t.events.status.includes('Accept the pairing request now'))
+  const tail = traceLines.slice(from)
+  check('unknown address: 07 unanswered logged', tail.includes('dex 07 stalled after mstPair: watch holds an old bond'))
+  check('unknown address: no pause, not marked, retry planned', !mock.state.bondStale && !mock.bondedMacs.includes('aa:bb:cc:dd:ee:ff') && t.client.retryDueAt() > 0)
   t.client.stop()
 }
 

@@ -19,6 +19,9 @@
  * OS bond was asked for before 07; a request after 07 00 never bonds
  * (s.lateBond). opts.staleBond: with the bond asked for before 07, 07 gets
  * no reply (the watch encrypts with a key the sensor dropped).
+ * opts.sharedBond: the watch and the sensor still share a bond, so mstPair
+ * encrypts the link at once (3534 on before 07) and a 07 drops it
+ * (s.bondDropped).
  * opts.bondByte forces the bond byte of 05 (a real ONE+ says 2 even after
  * bonding); opts.noBondReply leaves out 08 01; opts.ignoreEgv drops that many
  * 4E requests.
@@ -134,6 +137,9 @@ export async function fakeSensor(opts) {
   let pendingBond = null
   // egvNeedsBond: 4E only after a bond request in this connection (login).
   let linkBonded = false
+  // A J-PAKE pairing in this connection, and whether 07 came yet (3534 probe).
+  let pairedNow = false
+  let got07 = false
   const log = []
   const s = {
     queues,
@@ -158,6 +164,17 @@ export async function fakeSensor(opts) {
     idle() {
       return chain
     },
+    /**
+     * Status for a 3534 CCCD write in a pairing between mstPair and 07:
+     * 0 when the link is encrypted by a bond both sides still share
+     * (opts.sharedBond), 5 (insufficient authentication) otherwise.
+     * undefined anywhere else: the BLE mock then uses its own status.
+     */
+    controlCccd() {
+      if (pairedNow && linkBonded && !got07) return o.sharedBond ? 0 : 5
+      return undefined
+    },
+    bondDropped: false,
     /** The watch asked the OS to bond (mstPair). Logged with its timing. */
     bondCalls: [],
     onBond() {
@@ -291,6 +308,8 @@ export async function fakeSensor(opts) {
     }
     if (op === 0x02) {
       linkBonded = false
+      got07 = false
+      pairedNow = !!pendingKey
       slot = bytes.length >= 10 ? bytes[9] : 2
       // A fresh J-PAKE key belongs to the slot of the request that follows it.
       if (pendingKey) {
@@ -344,6 +363,13 @@ export async function fakeSensor(opts) {
       return push('3535', [0x06, 0x00])
     }
     if (op === 0x07) {
+      got07 = true
+      // sharedBond: 07 asks for a new bond; the watch keeps encrypting with
+      // the old key, so the sensor drops the one they shared (19:51, 10:26).
+      if (o.sharedBond) {
+        s.bondDropped = true
+        return push('3535', [0x07, 0x00])
+      }
       if (o.refuse07) return push('3535', [0x07, 0x0f])
       if (o.staleBond && linkBonded) return
       if (o.needBondFirst) {

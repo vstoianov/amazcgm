@@ -554,6 +554,41 @@ async function rejects(fn, code) {
   await challengeAuth(io8, key)
   const r8 = await bondLink(io8, { bondFirst: true })
   check('stale bond: 07 stall logged', !r8.bonded && io8.logs.includes('07 stalled after mstPair: watch holds an old bond'))
+  check('stale bond: reported as stale', r8.stale === true)
+
+  // The 3534 probe, only for an address the watch has bonded: after the
+  // reconnect's delay, never a 07 (10:26: a 07 made the sensor drop a
+  // shared bond; 12:01: a 3534 write right after mstPair broke a clean one).
+  const probeIo = async (sts) => {
+    const s = await fakeSensor({ key, bonded: false, needBondFirst: true })
+    const io = makeIo(s)
+    await challengeAuth(io, key)
+    const asked = []
+    const list = sts.slice()
+    io.probeControl = async (ms) => {
+      asked.push({ at: io.now(), ms })
+      return list.length ? list.shift() : 5
+    }
+    return { s, io, asked }
+  }
+  const sentBond = (x) => x.s.log.some((l) => /^3535 07/.test(l))
+  const p1 = await probeIo([0])
+  const t1 = p1.io.now()
+  const rp1 = await bondLink(p1.io, { bondFirst: true, probe: { delayMs: 2000, ms: 2500 } })
+  check('probe on: bonded and kept, no 07', rp1.bonded && rp1.kept && !sentBond(p1) && p1.io.logs.includes('3534 probe st 0'))
+  check('probe waits the delay before the write', p1.asked.length === 1 && p1.asked[0].at - t1 >= 2000)
+  const p2 = await probeIo([5, 0])
+  const rp2 = await bondLink(p2.io, { bondFirst: true, probe: { delayMs: 2000, ms: 2500 } })
+  check('a quick refusal is tried once more', rp2.kept && p2.asked.length === 2 && !sentBond(p2))
+  const p3 = await probeIo([5, 5])
+  const rp3 = await bondLink(p3.io, { bondFirst: true, probe: { delayMs: 2000, ms: 2500 } })
+  check('refused twice: stale, no 07', !rp3.bonded && rp3.stale && p3.asked.length === 2 && !sentBond(p3))
+  const p4 = await probeIo([-1])
+  const rp4 = await bondLink(p4.io, { bondFirst: true, probe: { delayMs: 2000, ms: 2500 } })
+  check('unanswered: stale at once, no retry, no 07', rp4.stale && p4.asked.length === 1 && !sentBond(p4))
+  const p5 = await probeIo([0])
+  const rp5 = await bondLink(p5.io, { bondFirst: true })
+  check('no probe option: probe not asked, 07 right after mstPair', rp5.bonded && p5.asked.length === 0 && p5.io.logs.indexOf('mstPair true before 07') + 1 === p5.io.logs.findIndex((l) => l.startsWith('bond 07 → 0700')))
 }
 
 // 11j. Bond step: alert at the first mstPair; without a popup a second

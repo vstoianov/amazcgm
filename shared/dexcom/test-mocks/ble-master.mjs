@@ -22,6 +22,9 @@ export class BLEMaster {
     this.sensor = null
     this.descSink = null
     this.cccdStatus = {}
+    // Confirmation delay in ms per characteristic and value (a list is used
+    // up one by one), as a stalled write queue delivers it.
+    this.cccdDelay = {}
     this.forward = null
     // 'throw' or 'refuse' makes startScan fail as a dead object's would.
     this.scanMode = BLEMaster.scanModeAll || ''
@@ -32,6 +35,7 @@ export class BLEMaster {
       this.calls = prev.calls
       this.sensor = prev.sensor
       this.cccdStatus = prev.cccdStatus
+      this.cccdDelay = prev.cccdDelay
       prev.forward = this
     }
     BLEMaster.nextFresh = false
@@ -67,10 +71,14 @@ export class BLEMaster {
         // ATT status per characteristic and value; a list is used up one by one.
         let st = this.cccdStatus[tail(chara) + ' ' + value]
         if (Array.isArray(st)) st = st.length ? st.shift() : 0
+        // No status set by the test: the fake sensor decides 3534 in a pairing.
+        if (st === undefined && tail(chara) === '3534' && this.sensor && this.sensor.controlCccd) st = this.sensor.controlCccd()
         if (st === 'none') return
+        let ms = this.cccdDelay[tail(chara) + ' ' + value]
+        if (Array.isArray(ms)) ms = ms.length ? ms.shift() : 0
         setTimeout(() => {
           if (this.connected && this.descSink) this.descSink(chara, desc, st || 0)
-        }, 1)
+        }, ms || 1)
       },
       enableCharaNotifications: (chara, on) => {
         this.calls.push('cccd ' + tail(chara) + ' ' + (on ? '0100' : '0000'))

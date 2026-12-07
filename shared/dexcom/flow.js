@@ -454,21 +454,33 @@ export async function pair(io, password, keys, onKey, slot, options) {
   }
   // 08 01 (or 06 01) in this connection: the OS bond exists on both sides.
   let bonded = false
+  let done = null
   if (status.bonded) {
     owned()
   } else {
-    const done = await certificates(io, options && options.takeSign, {
+    done = await certificates(io, options && options.takeSign, {
       onAsk: options && options.onAsk,
       onAttention: options && options.onAttention,
       onBondAccepted: options && options.onBondAccepted,
       onProof: owned,
       bondFirst: options && options.bondFirst,
+      probe: options && options.probe,
       popup: options && options.popup
     })
     if (done.proof || done.bonded) owned()
     bonded = !!done.bonded
   }
-  return { key: key, status: status, bonded: bonded }
+  // kept: the watch's existing bond encrypted the link (no 07). stale: no
+  // bond could be made (07 unanswered, or no 07 over a known watch bond).
+  // reply07: the sensor's answer to 07, if one was sent.
+  return {
+    key: key,
+    status: status,
+    bonded: bonded,
+    kept: !!(done && done.kept),
+    stale: !!(done && done.stale),
+    reply07: (done && done.reply07) || null
+  }
 }
 
 /**
@@ -532,7 +544,14 @@ export async function certificates(io, takeSign, options) {
   const proof = !!(out && out.length >= 2 && out[1] === 0x00)
   if (proof && opts.onProof) opts.onProof()
   const b = await bondLink(io, opts)
-  return { bonded: b.bonded, proof: proof || b.bonded, refused: b.refused }
+  return {
+    bonded: b.bonded,
+    proof: proof || b.bonded,
+    refused: b.refused,
+    kept: !!b.kept,
+    stale: !!b.stale,
+    reply07: b.reply07 || null
+  }
 }
 
 /** A reply whose status byte is not 00 ends the exchange (code 'cert'). */
@@ -565,7 +584,11 @@ function askBond(io, what, since) {
  * that worked (19:45), on a watch without a bond for the sensor:
  *
  *   06 19 → 06 01  done (with mstPair)
- *   06 00          mstPair, then 07 at once; 07 00, 08 01 about 1.3 s later
+ *   06 00          mstPair, then 07 at once; 07 00, 08 01 about 1.3 s later.
+ *                  With options.probe = { delayMs, ms } (only for an address
+ *                  the watch has bonded): after delayMs the 3534 CCCD
+ *                  (io.probeControl), never a 07. On → { bonded, kept };
+ *                  off → { stale }
  *   no 07 reply    the watch holds an old bond (logged); Zepp OS cannot drop it
  *   popup shown    (options.popup, from the page pausing) no writes; after
  *                  it closes 15 s more for 08 01. Never a second mstPair.
@@ -597,6 +620,32 @@ export async function bondLink(io, options) {
   if (opts.bondFirst) {
     askBond(io, 'before 07')
     firstAsk()
+    // Only on an address the watch is known to have bonded (the client
+    // decides). 07 asks the sensor for a new bond; the watch's old key
+    // keeps it from ever being made (19:51, 10:26: 07 00, no 08 01, the
+    // sensor dropped the bond). So never a 07 here: 3534 on means the
+    // bond is shared and kept, off means the sensor dropped it.
+    // The timing is the working reconnect's (12:51, 23:16): mstPair, about
+    // 2 s, then 3534. Written 146 ms after mstPair on a clean watch, 3534
+    // brought up the pairing popup and ruined the bond step (12:01).
+    const probe = opts.probe
+    if (probe && io.probeControl) {
+      await io.sleep(probe.delayMs || 0)
+      const end = now() + (probe.ms || 0)
+      let st = await io.probeControl(probe.ms)
+      io.log('3534 probe st ' + st)
+      if (st > 0 && end - now() > PROBE_RETRY_MS) {
+        await io.sleep(PROBE_RETRY_MS)
+        st = await io.probeControl(Math.max(1, end - now()))
+        io.log('3534 probe st ' + st)
+      }
+      if (st === 0) {
+        io.log("link encrypted by the watch's existing bond: no 07")
+        return { bonded: true, kept: true, refused: false, reply07: null }
+      }
+      io.log('no 07: it cannot bond over the watch bond')
+      return { bonded: false, stale: true, refused: false, reply07: null }
+    }
   }
   const sent = now()
   io.write('3535', bondRequest(), false)
@@ -604,7 +653,8 @@ export async function bondLink(io, options) {
   io.log('bond 07 → ' + (r7 ? bytesToHex(r7) : 'none'))
   // With mstPair already under way, a missing 07 reply is how a stale bond
   // on the watch showed (19:56 – 23:17): the link stalls on the old key.
-  if (!r7 && opts.bondFirst) io.log('07 stalled after mstPair: watch holds an old bond')
+  const stalled07 = !r7 && !!opts.bondFirst
+  if (stalled07) io.log('07 stalled after mstPair: watch holds an old bond')
   if (r7 && r7.length >= 2 && r7[1] !== 0x00) {
     io.log('bond refused')
     return { bonded: false, refused: true, reply07: r7 }
@@ -662,7 +712,8 @@ export async function bondLink(io, options) {
   }
   io.log(bonded ? 'bond reply ' + bytesToHex(bonded) : 'no bond reply')
   io.log((bonded ? 'bond 08 after ' : 'bond wait ') + (now() - sent) + ' ms')
-  return { bonded: !!(bonded && bonded.length >= 2 && bonded[1] === 1), refused: false, reply07: r7 }
+  const ok = !!(bonded && bonded.length >= 2 && bonded[1] === 1)
+  return { bonded: ok, stale: stalled07 && !ok, refused: false, reply07: r7 }
 }
 
 /**
@@ -670,6 +721,8 @@ export async function bondLink(io, options) {
  * once more (in earlier logs the popup came on the second call).
  */
 export const BOND_SECOND_ASK_MS = 2000
+/** A 3534 probe refused at once is tried once more after this long. */
+export const PROBE_RETRY_MS = 500
 /** Poll step while waiting for 08 01 or the popup. */
 export const BOND_STEP_MS = 250
 /** After the popup closes (the user decided), this long for 08 01. */

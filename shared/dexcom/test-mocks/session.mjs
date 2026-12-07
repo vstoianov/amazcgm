@@ -57,7 +57,7 @@ export function saveWatchBond(bond) {
   const mac = String(bond.mac).toLowerCase()
   const prev = mock.bond
   const same = prev && String(prev.mac).toLowerCase() === mac && prev.keyHex === bond.keyHex
-  const overOld = same ? !!prev.overOld : mock.bondedMacs.includes(mac)
+  const overOld = bond.overOld === false ? false : same ? !!prev.overOld : mock.bondedMacs.includes(mac)
   mock.bondedMacs = mock.bondedMacs.filter((x) => x !== mac).concat([mac])
   mock.bond = { ...bond, overOld: overOld }
 }

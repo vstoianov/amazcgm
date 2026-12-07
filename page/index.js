@@ -1155,10 +1155,16 @@ Page(
         } catch (e) {}
       }
       if (!this.pageClient) return
+      // A Dexcom client is never kept for the next page. One created by a
+      // closed page stalls every queued Bluetooth write for the 5 s queue
+      // timeout (23:21–00:16: 3535 on after 5 s, 02 → 03 in 7 s, the 04 sent
+      // after the sensor hung up). A fresh client from the new page reads
+      // normally; the key, bond and advert phase live in files.
+      const dexcom = this.pageClient.kind === 'dexcom'
       if (getSessionWanted()) {
         this.pageClient.setHooks({})
         this.pageClient.detach()
-        if (live) {
+        if (live && !dexcom) {
           holdClient(this.pageClient)
         } else {
           try {
@@ -3202,6 +3208,15 @@ Page(
         try {
           if (held.stop) held.stop()
           else if (held.park) held.park()
+        } catch (e) {}
+        clearHeldClient()
+        held = null
+      }
+      // A held Dexcom client (see onDestroy) is retired, never reused. park()
+      // keeps the session wanted; the fresh client below connects.
+      if (held && held.kind === 'dexcom') {
+        try {
+          if (held.park) held.park()
         } catch (e) {}
         clearHeldClient()
         held = null

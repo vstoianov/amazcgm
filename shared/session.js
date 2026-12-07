@@ -1211,7 +1211,9 @@ export function saveWatchBond(bond) {
   const mac = String(bond.mac).toLowerCase()
   const prev = file.bond
   const same = prev && String(prev.mac).toLowerCase() === mac && prev.keyHex === bond.keyHex
-  const overOld = same ? !!prev.overOld : file.bondedMacs.indexOf(mac) >= 0
+  // overOld: false from the caller: the watch's existing bond was just seen
+  // encrypting the link, so it is shared with the sensor, not stale.
+  const overOld = bond.overOld === false ? false : same ? !!prev.overOld : file.bondedMacs.indexOf(mac) >= 0
   const bondedMacs = file.bondedMacs.filter((x) => x !== mac)
   bondedMacs.push(mac)
   writeBondFile({ ...file, bond: { ...bond, overOld: overOld }, bondedMacs: bondedMacs.slice(-RETIRED_MAX) })

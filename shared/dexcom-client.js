@@ -126,6 +126,14 @@ const MATH_HOLD_POLL_MS = 200
 const CHECK_SENSOR_PROOFS = false
 /** How long to wait for the sensor to confirm a CCCD write. */
 const CCCD_WAIT_MS = 3000
+/**
+ * The 3534 probe in a pairing on an address the watch has bonded (bondLink).
+ * Same timing as the working reconnect (12:51, 23:16): mstPair, about 2 s,
+ * then 3534 (st 0 at once there). The sensor hangs up about 5 s after its
+ * last message, so both together stay under that.
+ */
+const PROBE_DELAY_MS = 2000
+const PROBE_WAIT_MS = 2500
 /** ATT status: insufficient authentication / insufficient encryption. */
 const ATT_NEED_AUTH = 5
 const ATT_NEED_ENC = 15
@@ -316,6 +324,8 @@ export function createDexcomClient(initialHooks) {
   let descWaiters = []
   // Write-complete callbacks for 3538 chunks (io.completes()).
   let chunkCompletes = 0
+  // Late 3538/3535 CCCD confirmations in this connection (onDesc).
+  let lateDescs = 0
 
   function status(text) {
     if (hooks.onStatus) hooks.onStatus(text)
@@ -390,9 +400,10 @@ export function createDexcomClient(initialHooks) {
   /**
    * The watch already made a Bluetooth bond with this address. xDrip+
    * removes the phone's old bond before every new one (removeBond, then
-   * createBond); Zepp OS has no call for that, so a new pairing starts on
-   * the old key, the sensor hangs up, and the "pair?" popup comes only
-   * after that. No pairing over an old bond has ever held on this watch.
+   * createBond); Zepp OS has no call for that, so a new pairing runs on the
+   * old key. That works while the sensor still shares the bond (the 3534
+   * probe finds the link encrypted, and no 07 is sent). Once the sensor has
+   * dropped it, only a factory reset of the watch helps.
    */
   function oldWatchBond(mac) {
     const m = String(mac || '').trim().toLowerCase()
@@ -432,14 +443,20 @@ export function createDexcomClient(initialHooks) {
     const code = Number(st) || 0
     const waiter = descWaiters.find((w) => w.id === id)
     if (waiter) waiter.finish(code)
-    else quiet('cccd ' + id + ' late st ' + code)
+    else {
+      quiet('cccd ' + id + ' late st ' + code)
+      // 3538/3535 go on before login and never wait on a bond. A late
+      // confirmation there means the write queue is stalling, not the sensor.
+      if (id === '3538' || id === '3535') lateDescs++
+    }
   }
 
   /**
    * Write a CCCD and wait for the sensor to confirm it before the next one.
-   * Resolves with the ATT status, or -1 when no confirmation came in time.
+   * Resolves with the ATT status, or -1 when no confirmation came in time
+   * (waitMs, default CCCD_WAIT_MS).
    */
-  function cccd(gen, uuid, value) {
+  function cccd(gen, uuid, value, waitMs) {
     const id = charId(uuid)
     return new Promise((resolve) => {
       let done = false
@@ -459,7 +476,7 @@ export function createDexcomClient(initialHooks) {
         return
       }
       descWaiters.push(entry)
-      timer = later(CCCD_WAIT_MS, () => entry.finish(-1))
+      timer = later(waitMs || CCCD_WAIT_MS, () => entry.finish(-1))
       try {
         ble.write.descriptor(uuid, '2902', value)
       } catch (e) {
@@ -739,6 +756,7 @@ export function createDexcomClient(initialHooks) {
   }
 
   async function prepareProfile(gen, pairFlag) {
+    lateDescs = 0
     if (ble.destroyProfile) {
       try {
         ble.destroyProfile()
@@ -1025,18 +1043,22 @@ export function createDexcomClient(initialHooks) {
   }
 
   /** Records the OS bond for the stored key (once per key). */
-  function rememberBond(s, mac) {
-    const keyHex = getDexcomState().keyHex
+  /** kept: the watch's existing bond encrypted the link, so it is not stale. */
+  function rememberBond(s, mac, kept) {
+    const st = getDexcomState()
+    const keyHex = st.keyHex
     if (!keyHex) return
     const bond = bondFor(s)
     if (bond && bond.keyHex === keyHex && bond.mac === mac) return
-    saveWatchBond({
+    const record = {
       mac: mac,
-      serial: String((s && s.serial) || getDexcomState().serial || ''),
+      serial: String((s && s.serial) || st.serial || ''),
       code: String((s && s.code) || ''),
       keyHex: keyHex,
       at: Date.now()
-    })
+    }
+    if (kept) record.overOld = false
+    saveWatchBond(record)
     quiet('bond saved')
   }
 
@@ -1200,15 +1222,11 @@ export function createDexcomClient(initialHooks) {
       state = keyCleared('no bond yet')
     }
     let key = state.keyHex && state.keyHex.length === 32 ? hexToBytes(state.keyHex) : null
-    // No pairing over an old watch bond (oldWatchBond): it ends in a late
-    // popup and "link lost". Connect allows one try (staleTry).
+    // A pairing over the watch's old bond is allowed: if that bond still
+    // encrypts the link, the bond step keeps it (3534 probe, no 07). A bond
+    // the sensor dropped fails once and pauses (bondstale, after pairing).
     const knownMac = String(state.mac || '').trim().toLowerCase()
     const overOldBond = !key && oldWatchBond(knownMac)
-    if (overOldBond && String(state.staleTry || '').toLowerCase() !== knownMac) {
-      patchState({ bondStale: knownMac })
-      quiet('old watch bond for ' + knownMac + ': pairing would fail')
-      throw flowError('bondstale', 'Old Bluetooth bond')
-    }
     // A pairing without the phone cannot finish: do not build keys or scan
     // for it. The phone also makes the keys (DEX_KEYS) right after this.
     const needPhone = !key && !!hooks.onAssist
@@ -1329,6 +1347,21 @@ export function createDexcomClient(initialHooks) {
         }
       } else {
         log('Pairing…')
+        // On an address the watch has bonded (bondedMacs: a mode change or
+        // a new Sync of the same sensor), the bond step probes 3534 instead
+        // of sending 07, which could only break a shared bond or go
+        // unanswered (flow.js bondLink). Anywhere else (first pairing, new
+        // sensor, after a factory reset) mstPair → 07 at once, as at 19:45
+        // and 12:47: a 3534 write in between ruined that path (12:01).
+        // After an uninstall the store is empty too, and the watch's bond
+        // cannot be told apart from none without that write.
+        const knownBond = oldWatchBond(String(mac).toLowerCase())
+        const probe = knownBond ? { delayMs: PROBE_DELAY_MS, ms: PROBE_WAIT_MS } : null
+        io.probeControl = async (ms) => {
+          const st = await cccd(gen, CONTROL, CONTROL_CCCD, ms)
+          if (st === 0) control.on = true
+          return st
+        }
         const paired = await pair(
           io,
           String(s.code),
@@ -1361,11 +1394,16 @@ export function createDexcomClient(initialHooks) {
             // The order of the only bond that worked (19:45): mstPair, then
             // 07. 07 first and mstPair after 07 00 killed the link 70 ms
             // later on a watch without any bond (11:22).
-            bondFirst: true
+            bondFirst: true,
+            probe: probe
           }
         )
         reportDropped()
-        if (paired && paired.bonded) rememberBond(s, mac)
+        if (paired && paired.kept) quiet('bond kept')
+        if (paired && paired.bonded) rememberBond(s, mac, !!paired.kept)
+        // The probe found the watch's bond dropped by the sensor: the
+        // old-bond pause below (known address only).
+        if (paired && paired.stale && knownBond) throw flowError('nodata', 'no bond: old watch bond')
       }
       const askedOnRefuse = () => {
         pairAsked = true
@@ -1377,16 +1415,21 @@ export function createDexcomClient(initialHooks) {
     } catch (e) {
       // Writes the stack refused, also when the session failed.
       reportDropped()
+      // 23:21–00:16: every queued write waited the 5 s queue timeout, so the
+      // sensor hung up mid-login and 3534 came too late. Such a connection
+      // says nothing about the bond and does not count against it.
+      const stalled = lateDescs > 0
+      if (stalled) quiet('ble queue stalled (late completions ' + lateDescs + ')')
       // A pairing that asked the OS to bond and never got an encrypted link,
       // on an address the watch has an old bond for: that bond is why.
-      if (pairing && pairingBondAsked && !control.on && !(e && e.code === 'stopped') && oldWatchBond(mac)) {
+      if (pairing && pairingBondAsked && !control.on && !stalled && !(e && e.code === 'stopped') && oldWatchBond(mac)) {
         patchState({ bondStale: String(mac).toLowerCase(), staleTry: '' })
         quiet('old watch bond for ' + String(mac).toLowerCase() + ': pairing could not bond')
         throw flowError('bondstale', 'Old Bluetooth bond')
       }
       // Only a stored key counts; a pairing that failed before ownership
       // stored none, and the next connection pairs again.
-      if (accepted && getDexcomState().keyHex && !(e && e.code === 'stopped')) noDataAfterLogin(e, pairAsked && !control.on)
+      if (accepted && getDexcomState().keyHex && !(e && e.code === 'stopped')) noDataAfterLogin(e, pairAsked && !control.on && !stalled)
       throw e
     }
     const now = Date.now()

@@ -133,7 +133,7 @@ So:
   - After that the packet is given up (`<label> chunk N not sent`, `pakeref`) and the client retries 15 s later.
   - This applies to r1, r2, r3, both certificates and the signature.
 - **One line per packet:** `r1 out 8, completes 8, resent N, refused M`.
-- **Not new since 7c920c3.** That commit wrote chunks the same way (without response, 40 ms apart, unconfirmed), and the write path in `lib/ble-master.js` hasn't changed since. It lost fewer chunks before the factory reset only because the radio was quieter.
+- **Not new since 7c920c3.** That commit wrote chunks the same way (without response, 40 ms apart, unconfirmed), and the write code in `lib/ble-master.js` hasn't changed since. It lost fewer chunks before the factory reset only because the radio was quieter. A separate problem that did come with 7c920c3, the 5 s write stall on an adopted client, is under "A kept Dexcom client is no longer adopted".
 
 **Pairing needs the phone.** Round 3 and the key come from the phone (`DEX_SOLVE`); without it the watch needs about 37 s and the sensor hangs up after about 5 s. A pairing therefore starts only when the phone answers: a `DEX_PING` before the scan (else no scan, status **Open the Zepp app on the phone to pair**, retry in 30 s, code `nophone`), and at `found` a phone reply within the last 30 s (else `phone silent Ns, advert skipped`). `shake timeout` in the log means the watch cannot reach the Zepp app at all (Send log fails the same way). Reconnects with a stored key do not need the phone.
 
@@ -161,7 +161,7 @@ So:
 | stale (23:55, 10:58) | `07` → `mstPair` | popup, accepted, no `08 01` |
 | none (11:22, after a factory reset) | `07` → `mstPair` | link drops 70 ms after `mstPair` |
 
-So the sensor needs the OS pairing already under way when it gets `07`. `bondLink` runs with `bondFirst`: `06 19` → `06 00` → `mstPair` (`mstPair true before 07`) → `07` at once → `07 00` → `08 01`, one `mstPair` only. The popup-aware wait stays (nothing written while a popup is open, 15 s more after it closes). No reply to `07` after `mstPair` logs `07 stalled after mstPair: watch holds an old bond`; only a factory reset of the watch clears that.
+So the sensor needs the OS pairing already under way when it gets `07`. `bondLink` runs with `bondFirst`: `06 19` → `06 00` → `mstPair` (`mstPair true before 07`) → `07` at once → `07 00` → `08 01`, one `mstPair` only. The popup-aware wait stays (nothing written while a popup is open, 15 s more after it closes). No reply to `07` after `mstPair` logs `07 stalled after mstPair: watch holds an old bond`; only a factory reset of the watch clears that. On an address the watch has bonded, the client probes 3534 instead of sending `07` (below).
 
 **Bond record** (`dexcomBond.json`, `getWatchBond` in `shared/session.js`): `{ mac, serial, keyHex, at }`, saved on `08 01` or when 3534 switched on (`bond saved`). It lives apart from the Dexcom state because the watch's bond outlives a new scan. Rules:
 - A stored key without a bond record for this sensor is dropped (`key dropped: no bond yet`) and the watch pairs again. At 11:22 a key was stored at `0D 00` but the bond step failed. Logging in with it gives `bond 2`, and `mstPair` without `07` never bonds. No bond exists, so pairing again breaks nothing.
@@ -190,12 +190,43 @@ A watch restart does not clear the bond, the watch has no paired-device list, an
 | next day (Connect, popup accepted) | link lost |
 | 19:45 (first ever), 12:47 (after a factory reset) | bonded, readings, and the reconnect (12:51) works |
 
-**The client now refuses to pair over an old bond.**
-- **Before a pairing:** a pairing without a key, for an address in `bondedMacs`, stops before the scan. It logs `old watch bond for <mac>: pairing would fail`, stores `bondStale = <mac>` and shows **Watch keeps an old Bluetooth bond / Factory reset the watch to pair**. There is no phone solve, no J-PAKE and no popup.
-- **One try with Connect:** Connect (`clearDexcomPauses`) allows one try (`staleTry`), and so does Connect from **Bluetooth bond lost**. That try shows no vibration and no **Accept the pairing request now**.
-- **A failed try:** if the try asked the OS to bond and never got 3534 switched on, the pause comes back (`pairing could not bond`).
-- **Reset:** a reading clears `staleTry`, and a factory reset clears `bondedMacs`.
-- **Per address:** the bond and this check belong to one sensor address. A new sensor has a new address with no bond on the watch, so it pairs on the clean path (as at 19:45 and 12:47) and is never blocked. A reset is needed only to re-pair the same sensor after something else paired with it. Whether Zepp OS limits how many old bonds it stores (one per 10-day sensor) is not known yet. A limit would show as a new sensor failing on the clean path.
+**`07` breaks a bond the sensor still shares (10:26 log).** The app had been reinstalled: empty history, no key and no bond file. The watch still kept its bond with DX02ZB from the night before, so **Sync** + **Connect** paired from scratch over it:
+
+| Pairing | Watch bond before | `mstPair` → `07` | `08 01` | 3534 in that session | Next connection |
+|---|---|---|---|---|---|
+| 19:45, 12:47 | none | `07 00` | 1.3 s later | on | works (12:51) |
+| 19:51 (stored key, no J-PAKE) | shared | `07 00` | none | not tried | 19:56: `07` unanswered (stale) |
+| 10:26 (after a reinstall) | shared | `07 00` | none | **on**, `glucose 101` | refused: `mstPair`, 3534 `st -1` ×2, `link down +12s`, popup |
+| 19:56–23:17 | stale | none | none | off | stale |
+
+- **The bond still worked at 10:26.** 3534 came on without `08 01`, so the link was encrypted with the bond both sides shared. The J-PAKE earlier in that connection hadn't broken it.
+- **`07` broke it.** `07` asks the sensor for a new bond. The watch already holds one, so `mstPair` only encrypts with the old key, a new bond is never made, `08 01` never comes, and the sensor is left without a bond for the watch.
+- **19:51 shows the same without any J-PAKE.** A stored-key login sent `07` (an old build), got `07 00` and no `08 01`, and the very next connection was already stale.
+- The 20:26 row below ("one reading, then every reconnect refused") is the same pattern.
+
+**A 3534 write right after `mstPair` breaks the clean path (12:01, after a factory reset).** One build probed 3534 between `mstPair` and `07` on every pairing:
+
+| | 12:47 (clean watch, worked) | 12:01 (clean watch, probe) |
+|---|---|---|
+| after `mstPair true before 07` | `tx 07` 45 ms later | 3534 CCCD write |
+| | `07 00` after 72 ms | `cccd 3534 st -1` after 146 ms (Zepp OS reported the write failed) |
+| | `08 01` after 1.3 s, no popup | "pair?" popup after 206 ms (`ui pause`) |
+| | `cccd 3534 st 0`, glucose | `tx 07` at 272 ms, during the popup: no reply, no `08 01` |
+
+- **On a clean watch, `07` must follow `mstPair` at once,** with nothing in between.
+- **"`07` unanswered" is no proof of an old bond.** That build marked the address as bonded and asked for a factory reset right after one.
+
+**The 3534 probe now (`bondLink` option `probe = { delayMs, ms }`).** It runs only for an address in `bondedMacs`, the addresses the watch has bonded. That covers a mode change and a new Sync of the same sensor, because the bond file survives those.
+
+| Address | Bond step |
+|---|---|
+| unknown: first pairing, new sensor, after a factory reset, after an uninstall | `mstPair` → `07` at once → `07 00` → `08 01` (19:45, 12:47). A pairing that doesn't bond only retries at the next broadcast; nothing is marked and nothing pauses. |
+| in `bondedMacs` | `mstPair`, 2 s, then the 3534 CCCD (`3534 probe st N`), the timing of the working reconnect (12:51, 23:16). One retry after 500 ms on a quick refusal. Never a `07`. On: `link encrypted by the watch's existing bond: no 07`, `bond kept`, bond record saved with `overOld: false`. Off: `no 07: it cannot bond over the watch bond`, then `pairing could not bond` and **Watch keeps an old Bluetooth bond / Factory reset the watch to pair**. |
+
+- **After an uninstall the store is empty,** exactly as after a factory reset, though the watch still holds its bond. The only test that tells them apart (the 3534 write) breaks the clean case. So that case takes the clean path: its `07` makes the sensor drop the bond, and a factory reset follows. Install updates over the app; never uninstall it first.
+- **No block before the scan any more.** Pairing over a bond the watch already has is allowed, because it works while the sensor still shares that bond. Connect from the old-bond pause allows one more try (`staleTry`).
+- **Not proven yet:** that a J-PAKE pairing without `07` keeps the bond after the link closes.
+- **Per address:** a new sensor has a new address with no bond on the watch, so it pairs on the clean path.
 
 **A bond that holds for one session only (20:26 → 21:07).**
 - At 13:56 the Dexcom app took slot 02 back and the sensor dropped the watch's bond.
@@ -316,6 +347,28 @@ Now `detach()` marks the client orphaned (`page closed during session` if busy),
 - after 3 sessions in a row whose scan could not start even on a new object, the status says **Bluetooth scan unavailable** and the page shows its Bluetooth-stuck notice once. Retries continue.
 
 No link is up when the object is replaced. The bond lives in the watch's Bluetooth stack, so it survives.
+
+**A kept Dexcom client is no longer adopted.** Rebuilding the `BLEMaster` inside the kept client made scans work, but every Bluetooth write then waited 5 s. The page now parks the Dexcom client when it closes (`park()`: link torn down, timers stopped, the session stays wanted) and never holds it. The new page creates a fresh client (`Requesting Bluetooth…`). The key, the bond record, the advert phase and the pauses are all in files, so nothing is lost. A Dexcom client still held from an older build is parked and replaced in `onInit`. Libre keeps its hold/adopt path. `rearmWatchdog()` stays in the client but the page no longer calls it for Dexcom.
+
+The 23:16–00:16 log, after the page closed right after a reading (`page destroy linked=1`) and the next page adopted the client (`BLE rebuilt (adopt)`). In a normal login each step takes about 0.1 s (19:51, 20:00, 12:51, 23:16):
+
+| 23:21 | Step |
+|---|---|
+| 06.604 | `cccd 3538 0100 st 0` |
+| 09.616 | `cccd 3535 0200 st -1` (the 3 s wait ran out) |
+| 09.725 | `tx 3535 02` queued |
+| 11.696 | `cccd 3535 late st 0`: the 3535 write went out 5 s after the 3538 one |
+| 16.800 | `rx 3535 03`: `02` went out 5 s after that |
+| 16.856 | `tx 3535 04` queued |
+| 21.901 | `link down`: the sensor hangs up 5 s after its last message, before our `04` (due at about 21.8) reached it |
+
+- **The cause is `lib/ble-master.js` `QueueManager`.** It runs one write at a time. After each descriptor write or write with response, it polls a completion flag and gives up after `#queue_timeout = 5000`. On the adopted client the queue never saw the flag, so every queued write held it for the full 5 s. Our own completion callbacks still arrived; that's why we logged `late st 0`.
+- **00:14 shows the same stall.** The `04` landed just in time (`05` came 4.99 s later). Then `cccd 3534` took 4.97 s after `mstPair`, and the glucose request came after the sensor had hung up (`no data after login 1`).
+- **All 25 sessions from 23:21 to 00:16 ran on an adopted client.** Every session started by a fresh client in earlier logs was fast (`launch relaunch` → `Requesting Bluetooth…` at 18:55 and 21:48).
+- **Readings first stopped after a reading.** The page holds a client only after it has had a reading (`hadLive`). So readings worked until the first page close after a reading.
+- **Commits.** 7c920c3 started restarting sessions in the adopted client, and its scans failed (above). The `BLE rebuilt (adopt)` fix let it scan, but every write stalled. Both are the same problem: a client and `BLEMaster` created by a page that has closed. The earlier note that the write path was unchanged since 7c920c3 holds only for the write code. 7c920c3 began running that code from a closed page's client.
+
+**A stalled connection is not a lost bond.** A 3538 or 3535 switch-on confirmed after its 3 s wait (`cccd … late`) means the write queue is stalling. These two go on before login and never wait on a bond. Such a connection logs `ble queue stalled (late completions N)`. Its missing 3534 doesn't count as a bond miss and can't trigger the old-bond check. Before this, two stalled logins would have paused with **Bluetooth bond lost**, and Connect from there leads to **Watch keeps an old Bluetooth bond**, though the bond was fine. A late 3534 confirmation still counts, because a bond that really is lost produces those (21:09: `cccd 3534 late st -1`).
 
 Elliptic-curve points are kept in Jacobian coordinates through each scalar multiplication, and proofs are checked with one combined multiply (Shamir's trick). One multiply takes about 1 ms on a desktop, down from 12 ms.
 

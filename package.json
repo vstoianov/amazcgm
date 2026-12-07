@@ -1,6 +1,6 @@
 {
   "name": "amaz-cgm",
-  "version": "1.9.1-rc",
+  "version": "1.9.2-rc",
   "license": "GPL-3.0-or-later",
   "private": true,
   "type": "module",
