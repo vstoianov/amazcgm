@@ -6,7 +6,7 @@
     "appType": "app",
     "version": {
       "code": 202,
-      "name": "1.9.2-rc"
+      "name": "1.9.2"
     },
     "icon": "icon.png",
     "vender": "vstoianov",
