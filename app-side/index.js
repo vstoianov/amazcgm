@@ -1,6 +1,7 @@
 import { BaseSideService } from '@zeppos/zml/base-side'
 import { settingsLib } from '@zeppos/zml/base-side'
-import { asScanText, scanFingerprintFromText } from '../shared/sensor-config'
+import { asScanText, looksLikeScan, scanFingerprintFromText } from '../shared/sensor-config'
+import { handleAssist, isAssistMethod } from '../shared/dexcom/assist.js'
 
 const STORE_CHUNK = 800
 /** Settings keys left over from the removed Wi-Fi fetch. */
@@ -38,15 +39,6 @@ function getScanJson() {
   const latest = asScanText(settingsLib.getItem('scanJsonLatest'))
   if (latest && looksLikeScan(latest)) return latest
   return asScanText(settingsLib.getItem('scanJson'))
-}
-
-function looksLikeScan(text) {
-  try {
-    const data = JSON.parse(text)
-    return !!(data && data.uid && data.patchInfo && data.bleAddress)
-  } catch (e) {
-    return false
-  }
 }
 
 function unlockCodeOf(text) {
@@ -89,6 +81,12 @@ AppSideService(
       })
     },
     onRequest(req, res) {
+      if (req && isAssistMethod(req.method)) {
+        // Dexcom pairing maths the watch is too slow for. Always replies;
+        // a failure comes back as { error }.
+        handleAssist(req.method, req.params).then((reply) => res(null, reply))
+        return
+      }
       if (req.method === 'PUT_LOG') {
         const p = (req && req.params) || {}
         const part = Number(p.part) || 0

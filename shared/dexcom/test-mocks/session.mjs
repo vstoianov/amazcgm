@@ -1,0 +1,75 @@
+export const mock = {
+  sensor: null,
+  state: null,
+  phase: -1,
+  wanted: false,
+  backfilled: [],
+  bond: null,
+  retiredMacs: [],
+  bondedMacs: []
+}
+
+function empty() {
+  return { code: '', serial: '', keyHex: '', mac: '', activationMs: 0, lastSequence: 0, lastTxTime: 0, rejectedCode: '', keyRejected: '', slotRefused: '', bondLost: '', bondStale: '', staleTry: '', slot: 0, pendingKeys: null, signNonce: null, owned: false, pairGen: 0, noData: 0 }
+}
+mock.state = empty()
+
+export function getSensor() {
+  return mock.sensor
+}
+export function getDexcomState() {
+  return { ...empty(), ...mock.state }
+}
+export function saveDexcomState(next) {
+  mock.state = { ...empty(), ...(next || {}) }
+  return { ...mock.state }
+}
+export function loadAdvertPhase() {
+  return mock.phase
+}
+export function saveAdvertPhase(ms) {
+  mock.phase = ms
+}
+export function setSessionWanted(on) {
+  mock.wanted = on
+}
+export function backfillHistory(points) {
+  mock.backfilled.push(...points)
+}
+export function clearDexcomPauses() {
+  if (!mock.state) return
+  if (mock.state.bondStale) mock.state = { ...mock.state, bondStale: '', staleTry: mock.state.bondStale }
+  if (mock.state.bondLost) {
+    mock.state = { ...mock.state, rejectedCode: '', keyRejected: '', slotRefused: '', bondLost: '', keyHex: '', owned: false, noData: 0, staleTry: String(mock.state.mac || '').toLowerCase() }
+    mock.bond = null
+    return
+  }
+  mock.state = { ...mock.state, rejectedCode: '', keyRejected: '', slotRefused: '' }
+}
+export function getWatchBond() {
+  return mock.bond && mock.bond.mac ? { ...mock.bond } : null
+}
+export function saveWatchBond(bond) {
+  if (!(bond && bond.mac)) {
+    mock.bond = null
+    return
+  }
+  const mac = String(bond.mac).toLowerCase()
+  const prev = mock.bond
+  const same = prev && String(prev.mac).toLowerCase() === mac && prev.keyHex === bond.keyHex
+  const overOld = bond.overOld === false ? false : same ? !!prev.overOld : mock.bondedMacs.includes(mac)
+  mock.bondedMacs = mock.bondedMacs.filter((x) => x !== mac).concat([mac])
+  mock.bond = { ...bond, overOld: overOld }
+}
+export function getBondedMacs() {
+  return mock.bondedMacs.slice()
+}
+export function clearWatchBond() {
+  mock.bond = null
+}
+export function releaseWatchBond() {
+  if (mock.bond && !(mock.state && mock.state.keyHex && mock.state.keyHex === mock.bond.keyHex)) mock.bond = null
+}
+export function getRetiredMacs() {
+  return mock.retiredMacs.slice()
+}
