@@ -42,6 +42,7 @@ const DEXCOM_FILE = 'dexcomState.json'
 const DEXCOM_BOND_FILE = 'dexcomBond.json'
 const LIVE_FILE = 'libreLive.json'
 const SVC_FILE = 'libreSvc.json'
+const DEX_RELAUNCH_FILE = 'dexRelaunch.json'
 const HISTORY_FILE = 'libreHistory.json'
 const CAL_FILE = 'libreCal.json'
 const COUNT_KEY = 'libreUnlockCount'
@@ -483,6 +484,9 @@ export function resetUnlockCount() {
   setUnlockCount(getSensor().firstUnlockCount)
 }
 
+/** Longest advert phase kept: one Dexcom period. Libre phases are < 60 s. */
+const ADVERT_PHASE_MAX = 5 * 60 * 1000
+
 function emptyLive() {
   return {
     wanted: false,
@@ -526,7 +530,10 @@ function parseLive(raw) {
       pageClosedAt: Number.isFinite(pageClosed) && pageClosed > 0 ? pageClosed : 0,
       unlockRejectedAt: Number.isFinite(rejected) && rejected > 0 ? rejected : 0,
       bleStuckAt: Number.isFinite(stuck) && stuck > 0 ? stuck : 0,
-      advertPhase: Number.isFinite(phase) && phase >= 0 && phase < 60000 ? Math.round(phase) : -1
+      // Up to a Dexcom period (5 min). The old 60 s Libre limit dropped every
+      // ONE+ phase from 60 s on, so the watch scanned ~290 s of every 300 s.
+      // Libre stores and accepts only phases below 60 s (sensor-client.js).
+      advertPhase: Number.isFinite(phase) && phase >= 0 && phase < ADVERT_PHASE_MAX ? Math.round(phase) : -1
     }
   } catch (e) {
     return emptyLive()
@@ -1050,7 +1057,6 @@ export function saveUiAliveAt() {
   writeLiveFile()
 }
 
-const ADVERT_PHASE_MAX = 5 * 60 * 1000
 
 export function saveAdvertPhase(ms) {
   const n = Number(ms)
@@ -1258,17 +1264,60 @@ export function releaseWatchBond() {
   } catch (e) {}
 }
 
+function readSvcFile() {
+  const raw = readTextFile(SVC_FILE)
+  if (!raw) return {}
+  try {
+    const o = JSON.parse(raw)
+    return o && typeof o === 'object' ? o : {}
+  } catch (e) {
+    return {}
+  }
+}
+
+function positiveMs(v) {
+  const n = Number(v)
+  return Number.isFinite(n) && n > 0 ? n : 0
+}
+
+/** Written by the service only (the page reads it). Keeps the last "No glucose" time. */
 export function saveSvcAliveAt() {
-  writeTextFile(SVC_FILE, JSON.stringify({ aliveAt: Date.now() }))
+  const signalAt = positiveMs(readSvcFile().signalAt)
+  writeTextFile(SVC_FILE, JSON.stringify(signalAt ? { aliveAt: Date.now(), signalAt: signalAt } : { aliveAt: Date.now() }))
 }
 
 export function loadSvcAliveAt() {
-  const raw = readTextFile(SVC_FILE)
+  return positiveMs(readSvcFile().aliveAt)
+}
+
+/**
+ * When the service last posted "No glucose" (Dexcom). In the file, not in the
+ * service's state: Zepp OS restarts the service often, and each restart would
+ * post again at once.
+ */
+export function saveSvcSignalAt(at) {
+  const o = readSvcFile()
+  writeTextFile(SVC_FILE, JSON.stringify({ aliveAt: positiveMs(o.aliveAt) || Date.now(), signalAt: positiveMs(at) }))
+}
+
+export function loadSvcSignalAt() {
+  return positiveMs(readSvcFile().signalAt)
+}
+
+/**
+ * When the page's own Dexcom relaunch alarm is due (0: none). Written by the
+ * page only, read by the service so the two do not open the app twice.
+ */
+export function saveDexRelaunchAt(at) {
+  writeTextFile(DEX_RELAUNCH_FILE, JSON.stringify({ at: positiveMs(at) }))
+}
+
+export function loadDexRelaunchAt() {
+  const raw = readTextFile(DEX_RELAUNCH_FILE)
   if (!raw) return 0
   try {
     const o = JSON.parse(raw)
-    const n = Number(o && o.aliveAt)
-    return Number.isFinite(n) && n > 0 ? n : 0
+    return positiveMs(o && o.at)
   } catch (e) {
     return 0
   }

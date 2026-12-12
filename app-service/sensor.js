@@ -2,8 +2,24 @@ import { exit } from '@zos/app-service'
 import { notify } from '@zos/notification'
 import { Time } from '@zos/sensor'
 import { set as alarmSet } from '@zos/alarm'
-import { loadLiveState, saveSvcAliveAt, getAlarms, getSensor } from '../shared/session'
+import {
+  loadLiveState,
+  saveSvcAliveAt,
+  getAlarms,
+  getSensor,
+  loadSvcSignalAt,
+  saveSvcSignalAt,
+  loadDexRelaunchAt
+} from '../shared/session'
 import { isDexcomSensor, readingIntervalMs, staleAfterMs } from '../shared/sensor-config'
+import {
+  DEX_PERIOD_MS,
+  SIGNAL_QUIET_BEFORE_MS,
+  nextBroadcastIn,
+  relaunchPending,
+  serviceRelaunchDelayS,
+  signalDue
+} from '../shared/relaunch-timing'
 import { trace } from '../shared/trace'
 
 let alarmsMod = null
@@ -71,10 +87,31 @@ function serviceTiming() {
   const stale = staleAfterMs(sensor)
   const interval = readingIntervalMs(sensor)
   return {
+    dex: dex,
     stale: stale,
     relaunch: dex ? interval * 2 : 120000,
     signal: Math.max(20 * 60 * 1000, stale + interval)
   }
+}
+
+/**
+ * Dexcom only. 11 Dec: "No glucose" went out on every minute tick (this
+ * service cannot load the cooldown in shared/alarms.js), and each one paused
+ * the page 2.5-5 s later, also every page opened to read the next advert.
+ * Now at most every 10 minutes, never in a relaunch tick and never in the
+ * 90 s before an advert or a planned relaunch.
+ */
+function dexSignalAllowed(now, live, relaunchedNow) {
+  if (relaunchedNow) return false
+  if (!signalDue(now, loadSvcSignalAt())) return false
+  return !dexQuietNow(now, live)
+}
+
+/** Dexcom: an advert or a planned relaunch within 90 s; a notification now would pause that page. */
+function dexQuietNow(now, live) {
+  const toAdvert = nextBroadcastIn(now, live && live.advertPhase, DEX_PERIOD_MS)
+  if (toAdvert >= 0 && toAdvert <= SIGNAL_QUIET_BEFORE_MS) return true
+  return relaunchPending(now, loadDexRelaunchAt(), SIGNAL_QUIET_BEFORE_MS)
 }
 // The page writes uiAliveAt once a minute (Time.onPerMinute, also with the
 // screen off). 90s tolerates one late write; the two-tick confirmation below
@@ -284,11 +321,17 @@ AppService({
         } catch (e) {}
       }
 
+      let dexSignalWanted = false
       if (!silent && !grace && live.parsed && live.at && age > limits.signal) {
-        // Covers any cause (stuck BLE, sensor out of range, page frozen).
-        try {
-          postSignal('No glucose for ' + Math.round(age / 60000) + ' min')
-        } catch (e) {}
+        if (limits.dex) {
+          // Posted after the relaunch step below (dexSignalAllowed).
+          dexSignalWanted = true
+        } else {
+          // Covers any cause (stuck BLE, sensor out of range, page frozen).
+          try {
+            postSignal('No glucose for ' + Math.round(age / 60000) + ' min')
+          } catch (e) {}
+        }
       }
       if (live.bleStuckAt && age > limits.stale) {
         if (!silent && !grace && !this.state.stuckNoted) {
@@ -305,7 +348,7 @@ AppService({
         this.state.stuckNoted = false
         this.state.rejectNoted = false
         if (age > limits.stale && !silent && !grace && uiDead && now - lastAlive > STALE_NAG_MS) {
-          if (!this.state.staleNoted) {
+          if (!this.state.staleNoted && !(limits.dex && dexQuietNow(now, live))) {
             this.state.staleNoted = true
             post('AmazCGM', 'Open the app to reconnect the sensor', 0)
           }
@@ -313,6 +356,11 @@ AppService({
           this.state.staleNoted = false
         }
       }
+      // Dexcom with a known advert phase: open the page 15 s before the
+      // advert, once per advert, unless the page's own alarm covers it.
+      // Libre, or no phase yet: as before (2 s, at most every 10 minutes).
+      const dexTimed = limits.dex && nextBroadcastIn(now, live.advertPhase, DEX_PERIOD_MS) >= 0
+      let relaunchedNow = false
       if (!uiDead || age <= limits.relaunch) {
         this.state.lastRelaunchAt = 0
       } else if (
@@ -320,20 +368,41 @@ AppService({
         !grace &&
         uiDeadConfirmed &&
         live.wanted &&
-        now - (this.state.lastRelaunchAt || 0) >= RELAUNCH_EVERY_MS
+        now - (this.state.lastRelaunchAt || 0) >= (dexTimed ? DEX_PERIOD_MS - 30000 : RELAUNCH_EVERY_MS)
       ) {
-        this.state.lastRelaunchAt = now
+        let delay = 2
+        if (dexTimed) {
+          delay = relaunchPending(now, loadDexRelaunchAt(), DEX_PERIOD_MS)
+            ? -1
+            : serviceRelaunchDelayS(now, live.advertPhase, DEX_PERIOD_MS)
+        }
+        if (delay >= 0) {
+          this.state.lastRelaunchAt = now
+          relaunchedNow = true
+          try {
+            trace(
+              'svc relaunch ui=' +
+                Math.round((now - lastAlive) / 1000) +
+                's age=' +
+                Math.round(age / 1000) +
+                's' +
+                (dexTimed ? ' in ' + delay + 's (advert)' : '')
+            )
+          } catch (e) {}
+          try {
+            alarmSet({ url: 'page/index', delay: delay, param: 'svc' })
+          } catch (e) {}
+        }
+      }
+      if (dexSignalWanted && dexSignalAllowed(now, live, relaunchedNow)) {
         try {
-          trace(
-            'svc relaunch ui=' +
-              Math.round((now - lastAlive) / 1000) +
-              's age=' +
-              Math.round(age / 1000) +
-              's'
-          )
+          saveSvcSignalAt(now)
         } catch (e) {}
         try {
-          alarmSet({ url: 'page/index', delay: 2, param: 'svc' })
+          trace('svc signal posted (age ' + Math.round(age / 60000) + ' min)')
+        } catch (e) {}
+        try {
+          postSignal('No glucose for ' + Math.round(age / 60000) + ' min')
         } catch (e) {}
       }
     } catch (e) {

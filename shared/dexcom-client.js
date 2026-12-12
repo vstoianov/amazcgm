@@ -36,6 +36,7 @@ import {
 } from './session'
 import { DEXCOM_MODE, dexcomMode, dexcomSlot, isDexcomSensor, SENSOR_TYPE, staleAfterMs } from './sensor-config'
 import { getPause, pauseStats, setPause } from './dexcom/p256.js'
+import { nextBroadcastIn, tickStartDue } from './relaunch-timing'
 import {
   algorithmStateText,
   bytesToHex,
@@ -91,6 +92,12 @@ const CODE_REJECT_LIMIT = 3
 const BUSY_LIMIT_MS = SCAN_UNKNOWN_MS + 3 * 60 * 1000
 /** A sleep timer this late is treated as lost and the minute tick takes over. */
 const OVERDUE_MS = 15000
+/**
+ * A found this soon after the scan started does not date the advert: the
+ * sensor was already advertising (it does for ~6.5 s), so the found time is
+ * the scan's own start.
+ */
+const PHASE_FROM_SCAN_MS = 1000
 /**
  * A session connected this long is stuck (the counterpart of the Libre
  * client's stale-connect rescue). The longest real one: pairing (~15 s),
@@ -294,6 +301,9 @@ export function createDexcomClient(initialHooks) {
   let scanCount = 0
   let scanSeconds = 0
   let scanRadioAt = 0
+  // The running (or last) scan: its start and its window, for the minute tick.
+  let scanStartedAt = 0
+  let scanWindowMs = 0
   let notes = emptyNotes()
   let preparedKeys = null
   let timeSensor = null
@@ -666,6 +676,8 @@ export function createDexcomClient(initialHooks) {
       scanSettle = (err) => finish(err)
       scanning = true
       scanRadioAt = Date.now()
+      scanStartedAt = scanRadioAt
+      scanWindowMs = ms
       scanCount++
       const onDevice = (device) => {
         if (done || !alive(gen)) return
@@ -956,6 +968,13 @@ export function createDexcomClient(initialHooks) {
     if (!wanted || stopping) return
     const now = Date.now()
     if (busy) {
+      // 11 Dec evening: with the screen off the scan window's timer fired
+      // late or not at all, and scans ran ~4 minutes to the next advert.
+      if (scanSettle && scanStartedAt && scanWindowMs && now - scanStartedAt > scanWindowMs + OVERDUE_MS) {
+        quiet('scan timer late, stopping')
+        scanSettle(flowError('noadvert', 'no advert'))
+        return
+      }
       if (linkGen && linkedAt && now - linkedAt > LINKED_MAX_MS) {
         log('session stuck after connect')
         abort()
@@ -973,6 +992,18 @@ export function createDexcomClient(initialHooks) {
         cycle()
       }
       return
+    }
+    // 11 Dec evening: with the screen off the sleep timer (10 s before the
+    // advert) fired 17 s to over 3 minutes late and half the adverts were
+    // missed. The minute tick comes on time: the last one before the advert
+    // starts the scan.
+    if (nextDueAt) {
+      const phase = loadAdvertPhase()
+      if (tickStartDue(now, phase, nextDueAt)) {
+        quiet('minute start, advert in ' + Math.round(nextBroadcastIn(now, phase) / 1000) + 's')
+        cycle()
+        return
+      }
     }
     if (nextDueAt && now > nextDueAt + OVERDUE_MS) {
       quiet('timer late, running now')
@@ -1246,7 +1277,11 @@ export function createDexcomClient(initialHooks) {
     if (needPhone) pingWhileScanning(gen, scanText)
     const device = await scanOnce(gen, s)
     const mac = formatMac(device && device.dev_addr)
-    rememberPhase(Date.now())
+    // 11 Dec evening (20:11): a scan started after the advert found the
+    // sensor at its own start and moved the phase from 62 s to 69 s. Only a
+    // scan already running when the advert began dates it.
+    const foundAt = Date.now()
+    if (loadAdvertPhase() < 0 || foundAt - scanStartedAt >= PHASE_FROM_SCAN_MS) rememberPhase(foundAt)
     missStreak = 0
     log('found ' + (deviceName(device) || mac))
     if (needPhone && Date.now() - lastPhoneOkAt > PHONE_FRESH_MS) {
@@ -1612,7 +1647,12 @@ export function createDexcomClient(initialHooks) {
       return
     }
     failStreak = 0
-    schedule(nextAdvertDelay(), note)
+    const wait = nextAdvertDelay()
+    // 11 Dec: the phase was lost after every reading (15 s, then a scan of
+    // ~290 s). This line shows whether the next scan waits for the advert.
+    const phase = loadAdvertPhase()
+    quiet('next scan in ' + Math.round(wait / 1000) + 's (phase ' + (phase >= 0 ? Math.round(phase / 1000) + 's' : 'unknown') + ')')
+    schedule(wait, note)
   }
 
   /** Cancel the running session, if any, and free the radio. */

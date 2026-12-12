@@ -155,8 +155,12 @@ import {
   getUserStopped,
   setUserStopped,
   clearDexcomPauses,
-  releaseWatchBond
+  releaseWatchBond,
+  loadAdvertPhase,
+  loadDexRelaunchAt,
+  saveDexRelaunchAt
 } from '../shared/session'
+import { relaunchDelayS, UNKNOWN_PHASE_RELAUNCH_S } from '../shared/relaunch-timing'
 import {
   zoneForMmol,
   postGlucoseAlarm,
@@ -561,6 +565,11 @@ Page(
         )
       } catch (e) {}
       this.clearRelaunchTimer()
+      // The page is open: a Dexcom relaunch alarm from the last close is
+      // cancelled above, so the service no longer waits for it.
+      try {
+        if (loadDexRelaunchAt()) saveDexRelaunchAt(0)
+      } catch (e) {}
       this.touchUiAlive()
       try {
         markAppOpen()
@@ -649,11 +658,12 @@ Page(
       const lp = String(this.launchParams || '')
       const fromSvc = lp.indexOf('svc') >= 0
       const fromSelf = lp.indexOf('self') >= 0
+      const fromDex = lp.indexOf('dex') >= 0
       try {
         resetTraceSession()
         trace(
           (fresh ? 'launch fresh' : 'launch relaunch') +
-            (fromSvc ? ' svc' : fromSelf ? ' self' : '')
+            (fromSvc ? ' svc' : fromSelf ? ' self' : fromDex ? ' dex' : '')
         )
         if (fresh) {
           const now = Date.now()
@@ -1135,6 +1145,19 @@ Page(
             (at ? Math.round((Date.now() - at) / 1000) : -1) +
             's'
         )
+      } catch (e) {}
+      // Dexcom only (Libre keeps its held client, as in 1.8.6). Not while a
+      // pause waits for Connect or a Sync: the client then plans nothing.
+      try {
+        const c = this.pageClient
+        if (
+          c &&
+          c.kind === 'dexcom' &&
+          getSessionWanted() &&
+          ((c.isBusy && c.isBusy()) || (c.retryDueAt && c.retryDueAt() > 0))
+        ) {
+          this.armDexRelaunchAlarm()
+        }
       } catch (e) {}
       try {
         flushTrace()
@@ -2935,6 +2958,45 @@ Page(
       }
       setRelaunchAlarmId(0)
       setRelaunchAlarmIds([])
+    },
+
+    /**
+     * Dexcom: the page closes (Zepp OS closed it, or the screen went back to
+     * the watch face). Bluetooth runs only in the page, and the ONE+ can be
+     * read only at its advert, once every 5 minutes. 11 Dec: the service had
+     * been closed too (06:38, 08:06), nothing reopened the app, and no
+     * reading came for 48 minutes and 3 h 39 min. The page's own alarm opens
+     * it 15 s before the next advert, whatever happened to the service.
+     */
+    armDexRelaunchAlarm() {
+      if (!getSessionWanted()) return
+      this.clearRelaunchTimer()
+      const now = Date.now()
+      let phase = -1
+      try {
+        phase = loadAdvertPhase()
+      } catch (e) {}
+      let delay = relaunchDelayS(now, phase)
+      const known = delay >= 0
+      if (!known) delay = UNKNOWN_PHASE_RELAUNCH_S
+      try {
+        const id = alarmSet({ url: 'page/index', delay: delay, param: 'dex' })
+        if (id && Number(id) > 0) {
+          const n = Number(id)
+          this.relaunchAlarmId = n
+          this.relaunchArmedAt = now
+          setRelaunchAlarmId(n)
+          const list = getRelaunchAlarmIds()
+          if (list.indexOf(n) < 0) list.push(n)
+          setRelaunchAlarmIds(list)
+        }
+        saveDexRelaunchAt(now + delay * 1000)
+        trace('dex relaunch alarm in ' + delay + 's' + (known ? '' : ' (phase unknown)'))
+      } catch (e) {
+        try {
+          trace('dex relaunch alarm failed ' + (e && e.message ? e.message : e))
+        } catch (e2) {}
+      }
     },
 
     armSelfRelaunchAlarm() {
