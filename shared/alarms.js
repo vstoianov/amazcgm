@@ -1,7 +1,8 @@
 import { notify } from '@zos/notification'
 import { Vibrator, VIBRATOR_SCENE_CALL, VIBRATOR_SCENE_TIMER } from '@zos/sensor'
 import { create as createMedia, id as mediaId } from '@zos/media'
-import { getAlarms } from './session'
+import { getAlarms, getGlucoseUnit } from './session'
+import { fmtGlucose, unitLabel } from './units'
 import { trace, flushTrace } from './trace'
 
 const ALARM_COOLDOWN_MS = 60000
@@ -279,7 +280,8 @@ export function postGlucoseAlarm(zone, mmol) {
   const cfg = zone === 'hypo' ? a.low : a.high
   const durationSec = Math.max(1, Math.min(10, Number(cfg.duration) || 3))
   const durationMs = durationSec * 1000
-  const text = Number(mmol).toFixed(1) + ' mmol/L'
+  const unit = getGlucoseUnit()
+  const text = fmtGlucose(mmol, unit) + ' ' + unitLabel(unit)
   const sound = !!cfg.sound
   safeTrace(
     'alarm ' +

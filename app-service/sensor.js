@@ -6,6 +6,7 @@ import {
   loadLiveState,
   saveSvcAliveAt,
   getAlarms,
+  getGlucoseUnit,
   getSensor,
   loadSvcSignalAt,
   saveSvcSignalAt,
@@ -21,6 +22,7 @@ import {
   signalDue
 } from '../shared/relaunch-timing'
 import { trace } from '../shared/trace'
+import { fmtGlucose, unitLabel } from '../shared/units'
 
 let alarmsMod = null
 
@@ -63,7 +65,8 @@ function postGlucose(zone, mmol) {
     m.postGlucoseAlarm(zone, mmol)
     return
   }
-  const text = Number(mmol).toFixed(1) + ' mmol/L'
+  const unit = getGlucoseUnit()
+  const text = fmtGlucose(mmol, unit) + ' ' + unitLabel(unit)
   post('AmazCGM', zone === 'hypo' ? 'Low glucose ' + text : 'High glucose ' + text, 5)
 }
 

@@ -9,9 +9,9 @@ const DATE_H = sp(36)
 const GAP = sp(2)
 export const FACE_GLU_SIZE = sp(88)
 const GLU_H = sp(104)
-const SUB_H = sp(36)
+const SUB_H = sp(48)
 const BAT_GAP = sp(10)
-const BAT_H = sp(30)
+const BAT_H = sp(44)
 const EDGE = sp(12)
 // "88:88" in the system font is about 2.8 em wide.
 const TIME_EM_W = 2.8
@@ -98,21 +98,25 @@ export const FACE_TREND = {
   src: 'trend/flat_ok.png'
 }
 
+// Delta / age line. Shrinks towards FACE_SUB_MIN_SIZE for long status text.
+export const FACE_SUB_SIZE = sp(36)
+export const FACE_SUB_MIN_SIZE = sp(24)
+
 export const FACE_SUB = {
   ...centredRow(S.subY, SUB_H),
   color: COLORS.muted,
-  text_size: sp(22),
+  text_size: FACE_SUB_SIZE,
   align_h: align.CENTER_H,
-  align_v: align.TOP,
+  align_v: align.CENTER_V,
   text: ''
 }
 
 // Battery: icon + percentage, centred as one group.
-const BAT_BODY_W = sp(36)
-const BAT_BODY_H = sp(18)
-const BAT_NUB_W = sp(3)
-const BAT_PCT_W = sp(64)
-const BAT_GROUP_GAP = sp(8)
+const BAT_BODY_W = sp(54)
+const BAT_BODY_H = sp(26)
+const BAT_NUB_W = sp(4)
+const BAT_PCT_W = sp(96)
+const BAT_GROUP_GAP = sp(10)
 const BAT_GROUP_W = BAT_BODY_W + BAT_NUB_W + sp(2) + BAT_GROUP_GAP + BAT_PCT_W
 const BAT_X = Math.round((W - BAT_GROUP_W) / 2)
 const BAT_CY = S.batY + Math.round(BAT_H / 2)
@@ -163,7 +167,7 @@ export const FACE_BAT_PCT = {
   w: BAT_PCT_W,
   h: BAT_H,
   color: COLORS.muted,
-  text_size: sp(22),
+  text_size: sp(34),
   align_h: align.LEFT,
   align_v: align.CENTER_V,
   text: '--%'

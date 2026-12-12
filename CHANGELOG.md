@@ -3,6 +3,10 @@
 All notable changes to AmazCGM are listed here. The newest version is at the top.
 
 ## 1.9.3
+- Glucose in mg/dL. The new **Units** row in the menu switches between mmol/L and mg/dL; tap it to change. The watch face, the chart and its scale, the change line, alarms, calibration and notifications all follow. In mg/dL the alarm and calibration buttons step by 1 and 10 mg/dL. Values are still stored in mmol/L, so switching back and forth changes nothing else. The default stays mmol/L.
+- Watch face: the change line under the glucose ("+0.2 · 3 min") and the battery are much bigger (36 and 34 px instead of 22 px). A long status line gets smaller until it fits.
+- Watch face: glucose in range is green, the same as on the chart screen, instead of white.
+- Settings: bigger text on all menu rows and buttons. Some long menu subtitles are shorter so they fit.
 - Dexcom ONE+ uses much less battery. The watch lost the time of the sensor's 5-minute broadcast after every reading, so it started searching again 15 seconds later and kept the radio scanning about 290 of every 300 seconds. It now keeps that time and searches only around the next broadcast. Libre 2+ is not affected.
 - Dexcom ONE+ recovers by itself when Zepp OS closes the app. The app now reopens itself 15 seconds before the sensor's next broadcast, also when Zepp OS has closed the background service too. Before this, readings could stop for hours until the app was opened by hand. Missed values are filled from the sensor's backfill.
 - Dexcom ONE+ reads every 5-minute broadcast when the screen is off. With the screen off, the watch ran the app's timers up to several minutes late, so the search started after the sensor's few-second broadcast and every other reading came 5–10 minutes late, from the backfill. The search now starts from the watch's minute tick, which is on time, just before the broadcast. A search that runs too long is ended at the next minute, which also saves battery.

@@ -29,10 +29,21 @@ import {
   getAlarms,
   setAlarms,
   getChartWindow,
-  setChartWindow
+  setChartWindow,
+  getGlucoseUnit,
+  setGlucoseUnit
 } from './settings'
 
-export { HYPO_MMOL, HYPER_MMOL, getAlarms, setAlarms, getChartWindow, setChartWindow }
+export {
+  HYPO_MMOL,
+  HYPER_MMOL,
+  getAlarms,
+  setAlarms,
+  getChartWindow,
+  setChartWindow,
+  getGlucoseUnit,
+  setGlucoseUnit
+}
 
 const store = new LocalStorage()
 const COUNT_FILE = 'libreUnlockCount.txt'
