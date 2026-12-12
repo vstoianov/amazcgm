@@ -60,10 +60,18 @@ For Libre 2+ (EU) the watch connects to the sensor itself, unlocks the Bluetooth
 | Watch | Screen | Status |
 |---|---|---|
 | Amazfit Bip Max | 432×514 | Tested daily |
+| Amazfit Bip 6 | 390×450 rectangular | Experimental |
 | Amazfit T-Rex 3 | 480×480 round | Experimental: layout checked, sensor link not yet tested |
 | Amazfit T-Rex 3 Pro (48 mm / 44 mm) | 480×480 / 466×466 round | Experimental |
 | Amazfit Balance 2 / Balance 2 XT | 480×480 round | Experimental |
-| Amazfit Active Max | 480×480 round | Experimental |
+| Amazfit Active Max | 480×480 round | Tested daily |
+| Amazfit Balance 3 | 480×480 round | Experimental |
+| Amazfit Balance Ultra | 480×480 round | Experimental |
+| Amazfit Cheetah 2 Ultra | 480×480 round | Experimental |
+| Amazfit Cheetah 2 Pro | 480×480 round | Experimental |
+| Amazfit T-Rex Ultra 2 | 480×480 round | Experimental |
+| Amazfit T-Rex Dual Solar | 480×480 round | Experimental |
+| Amazfit Active 3 Premium | 390×450 rectangular | Experimental |
 
 One release file covers all of these watches. The Zepp app installs the right version for your watch.
 
