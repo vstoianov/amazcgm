@@ -3,7 +3,7 @@
 All notable changes to AmazCGM are listed here. The newest version is at the top.
 
 ## 1.9.3
-- Glucose in mg/dL. The new **Units** row in the menu switches between mmol/L and mg/dL; tap it to change. The watch face, the chart and its scale, the change line, alarms, calibration and notifications all follow. In mg/dL the alarm and calibration buttons step by 1 and 10 mg/dL. Values are still stored in mmol/L, so switching back and forth changes nothing else. The default stays mmol/L.
+- Glucose in mg/dL. The new **Units** row in the menu shows the current unit (**Units - mmol/L** or **Units - mg/dL**); tap it to switch. The watch face, the chart and its scale, the change line, alarms, calibration and notifications all follow. In mg/dL the alarm and calibration buttons step by 1 and 10 mg/dL. Values are still stored in mmol/L, so switching back and forth changes nothing else. The default stays mmol/L.
 - Watch face: the change line under the glucose ("+0.2 · 3 min") and the battery are much bigger (36 and 34 px instead of 22 px). A long status line gets smaller until it fits.
 - Watch face: glucose in range is green, the same as on the chart screen, instead of white.
 - Settings: bigger text on all menu rows and buttons. Some long menu subtitles are shorter so they fit.

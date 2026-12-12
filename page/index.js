@@ -1429,6 +1429,7 @@ Page(
         const g = menuRow(i, item.tone)
         const row = {
           bg: null,
+          label: null,
           sub: null,
           geom: g.bg,
           normalColor: g.normalColor,
@@ -1436,8 +1437,12 @@ Page(
         }
         try {
           row.bg = make(widget.FILL_RECT, g.bg)
-          make(widget.TEXT, { ...g.label, text: item.label })
-          row.sub = make(widget.TEXT, { ...g.sub, text: item.sub || '' })
+          if (item.single) {
+            row.label = make(widget.TEXT, { ...g.single, text: item.label })
+          } else {
+            row.label = make(widget.TEXT, { ...g.label, text: item.label })
+            row.sub = make(widget.TEXT, { ...g.sub, text: item.sub || '' })
+          }
           const hit = make(widget.TEXT, g.hit)
           this.bindRowPress(list, row, hit, () => onClick(item, i))
         } catch (e) {}
@@ -1548,7 +1553,7 @@ Page(
         rangeSub: winH + ' hours',
         alarmsSub:
           fmtGlu(alarms.low.mmol) + ' – ' + fmtGlu(alarms.high.mmol) + ' ' + unitLabel(getGlucoseUnit()),
-        unitSub: unitLabel(getGlucoseUnit()) + ' · tap to change',
+        unitLabel: 'Units - ' + unitLabel(getGlucoseUnit()),
         calSub: fit && fit.n > 0 ? 'Active · n=' + fit.n : 'Blood glucose ref',
         infoSub: serial ? serial + ' · #' + getUnlockCount() : 'Sensor & status',
         logSub:
@@ -1612,8 +1617,9 @@ Page(
             return
           }
           for (let i = 0; i < items.length; i++) {
-            const sub = list.rows[i] && list.rows[i].sub
-            if (sub) sub.setProperty(prop.TEXT, items[i].sub || '')
+            const row = list.rows[i]
+            if (row && row.label) row.label.setProperty(prop.TEXT, items[i].label || '')
+            if (row && row.sub) row.sub.setProperty(prop.TEXT, items[i].sub || '')
           }
         } catch (e) {}
       }, Math.max(50, wait))

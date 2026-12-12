@@ -120,7 +120,8 @@ export function buildMenuItems(meta) {
     { id: 'sync', label: 'Sync from phone', sub: m.syncSub || 'From Android app' },
     { id: 'range', label: 'Chart range', sub: m.rangeSub || '3 hours' },
     { id: 'alarms', label: 'Alarms', sub: m.alarmsSub || '3.9 – 10.0 mmol/L' },
-    { id: 'units', label: 'Units', sub: m.unitSub || 'mmol/L · tap to change' },
+    // One line: the title shows the current unit; a tap switches it.
+    { id: 'units', single: true, label: m.unitLabel || 'Units - mmol/L' },
     { id: 'cal', label: 'Calibrate', sub: m.calSub || 'Blood glucose ref' },
     { id: 'info', label: 'Info', sub: m.infoSub || 'Sensor & status' },
     { id: 'viewlog', label: 'View log', sub: 'Latest lines' },
@@ -171,6 +172,18 @@ export function menuRow(i, tone) {
       text_size: sp(32),
       align_h: align.CENTER_H,
       align_v: align.BOTTOM,
+      text: ''
+    },
+    // Label for a row without a subtitle: centred in the whole row.
+    single: {
+      x: sp(18),
+      y: y,
+      w: w - sp(36),
+      h: MENU_ITEM_H,
+      color: t.label,
+      text_size: sp(32),
+      align_h: align.CENTER_H,
+      align_v: align.CENTER_V,
       text: ''
     },
     sub: {
