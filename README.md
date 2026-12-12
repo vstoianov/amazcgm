@@ -5,7 +5,7 @@
 
 **CGM glucose readings directly on your Amazfit watch, over Bluetooth, with no phone in the loop.**
 
-**Current supported sensors**: Libre 2+ (EU), Dexcom ONE+
+**Current supported sensors**: Libre 2+ (EU), Dexcom G7/ONE+
 
 For Libre 2+ (EU) the watch connects to the sensor itself, unlocks the Bluetooth stream and shows a new reading every minute. For Dexcom G7/ONE+ the watch pairs once with the 4-digit code. The sensor does not stream: it wakes about every 5 minutes, and each time the watch connects, reads the new value (filling gaps from the sensor's backfill) and disconnects. The sensor would hang up a few seconds later anyway. Your phone can be off, at home or out of battery. You need a phone only once per sensor: NFC for Libre, or typing the pairing code and keeping the Zepp app open during the first pairing for ONE+.
 
