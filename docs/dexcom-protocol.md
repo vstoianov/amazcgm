@@ -370,6 +370,40 @@ The 23:16–00:16 log, after the page closed right after a reading (`page destro
 
 **A stalled connection is not a lost bond.** A 3538 or 3535 switch-on confirmed after its 3 s wait (`cccd … late`) means the write queue is stalling. These two go on before login and never wait on a bond. Such a connection logs `ble queue stalled (late completions N)`. Its missing 3534 doesn't count as a bond miss and can't trigger the old-bond check. Before this, two stalled logins would have paused with **Bluetooth bond lost**, and Connect from there leads to **Watch keeps an old Bluetooth bond**, though the bond was fine. A late 3534 confirmation still counts, because a bond that really is lost produces those (21:09: `cccd 3534 late st -1`).
 
+### The 11 December log: battery and gaps
+
+**The bond and login were fine.** 07:36–08:06 shows 7 readings in a row, one per advert, each about 4 s from `found` to glucose (`mstPair true (reconnect)`, ~2 s, `3534 st 0`). Every gap began when the page closed, and Bluetooth runs only in the page:
+
+| When | What happened | Readings lost |
+|---|---|---|
+| 06:38:00 | Zepp OS closes the service (`svc onDestroy`). At 06:41 the page is paused and closed; nothing is left to reopen the app | 06:41 → 07:29 |
+| 07:31:02 | `found`, page paused 0.2 s later, closed. The reopened page's connect times out | 1 |
+| 08:06:00 | The service is closed again. At 08:10 the page closes. The page restarts a dead service only after 10 minutes and arms its own alarm only after 5, so neither happened | 08:10 → 11:49 |
+| 11:51:03 | `found`, page paused, closed. The service reopens the page every 3 minutes (10 times, at hh:mm:04); each is paused 0.7 s after start and closed 25 s later, before the next advert | 11:51 → 13:25 |
+
+**The phase was lost after every reading.** `parseLive` in `shared/session.js` kept `advertPhase` only below 60 000 ms, the Libre limit since 1.6.4. This sensor advertised at hh:m1:03 and hh:m6:03, a phase of 63 s, so every read of the live file turned it into -1. `nextAdvertDelay()` then returned 15 s, and the next scan used the 5½-minute window. The scan counter shows it: `scanS=17` at 07:32, `295` at 07:37, … `2037` at 08:10 with 9 scans. The radio scanned about 290 s of every 300 s. That was the battery drain. The tests used a mocked session, so they never saw the limit. `parseLive` now keeps phases up to 5 minutes. Libre stores only phases below 60 s and its client ignores anything larger, so Libre is unaffected. After each reading the client logs `next scan in Ns (phase Ns)`.
+
+**The "No glucose" notification paused the page.** Once the last glucose was more than 20 minutes old, the service posted "No glucose for N min" on every minute tick. The 10-minute cooldown is in `postSignalAlarm` in `shared/alarms.js`, which the service can't load (`svc alarms lazy=notify-only`), so it called `notify()` directly with no cooldown. In every log where the service was alive and the glucose was over 20 minutes old, the page was paused 2.5–5 s after a service tick: 07:31:02, 11:51:03 and all 10 relaunches from 12:05 to 12:43 today, 15 cases on 5 December, 8 on 6 December. With fresh glucose (07:31–08:10) there was not a single pause. A paused page does nothing (11:51:03: no `connected` and no `connect timeout` in 33 s) and is then closed. So once readings were 20 minutes old, the notifications knocked out every page reopened to recover. The pauses at 06:41 and 08:10, with the service already gone, have another cause.
+
+**Now, for ONE+ only (Libre is unchanged):**
+- **"No glucose":** at most every 10 minutes. The time is stored in the service's file (`libreSvc.json`), because Zepp OS restarts the service often. It is never posted in a relaunch tick, or within 90 s before an advert or a planned relaunch. Each post logs `svc signal posted (age N min)`.
+- **The page's own alarm:** when the page closes with the session wanted and a retry planned, it sets an alarm that opens it 15 s before the next advert, or after 60 s with no phase (`dex relaunch alarm in Ns`, launch logged `launch relaunch dex`). The due time goes to `dexRelaunch.json`. This works even when the service is gone.
+- **The service's relaunch, with a known phase:** it comes from the one minute tick that falls 18–80 s before the advert, with a delay that opens the page 15 s before it (`svc relaunch … in Ns (advert)`). It is skipped while the page's alarm is pending.
+- **The timing helpers** are in `shared/relaunch-timing.js`.
+
+### The 11 December evening log: late timers
+
+With the fixes above, the evening log (19:02–21:11) kept the phase (`next scan in 285s (phase 62s)` after every reading), the page never closed (uptime +671 s to +8418 s), and no "No glucose" alert was needed. Zepp OS still closed the service three times; the page restarted it. But only 13 of the 26 adverts were read when they came. The other 13 came from the backfill (`backfill 2`–`4`) 5–15 minutes later.
+
+**With the screen off the page's timers fire late.** After a reading at hh:m6:07 the sleep timer is due at hh:m0:52, 10 s before the advert at hh:m1:02. It fired at 19:11:39, 19:21:58, 19:56:09 and 20:16:32 (17–66 s late), or not at all until the minute tick's `timer late, running now` at hh:m2:00 (8 times). Either way the scan began after the advert, which lasts about 6.5 s: the sensor was found at 20:11:08.5 but not from 19:56:09.6. The 75 s scan window's timer was late too: five scans ran about 4 minutes to the next advert, others ended 25–80 s late. `scanS` rose from 342 to 2794 between 19:06 and 21:09, about a third of the time. The minute tick (`Time.onPerMinute`) was on time throughout (hh:mm:00.2–01.0). Only the readings at 19:51 and 21:11, just after the watch was used, were on time.
+
+A late scan also moved the phase: found at 20:11:08, at the scan's own start, it set the phase to 69 s until 20:26.
+
+**Now:**
+- **Minute-tick start:** the last minute tick at least 1 s before the advert starts the scan (`minute start, advert in Ns`), when the planned wake is for that advert or earlier (`tickStartDue`). For phase 62 s that is the hh:m1:00 tick, about 1–2 s before the advert; for any phase at most 61 s before. The 10 s-early timer stays; whichever comes first starts the session.
+- **Overdue scan:** a minute tick that finds the scan running past its window plus 15 s ends it as a miss (`scan timer late, stopping`), and the next advert is planned as usual.
+- **Phase only from a running scan:** a found less than 1 s after the scan started doesn't update the phase (the sensor was already advertising). Three misses in a row still drop the phase.
+
 Elliptic-curve points are kept in Jacobian coordinates through each scalar multiplication, and proofs are checked with one combined multiply (Shamir's trick). One multiply takes about 1 ms on a desktop, down from 12 ms.
 
 ## What a live sensor still has to answer
@@ -417,3 +451,5 @@ Elliptic-curve points are kept in Jacobian coordinates through each scalar multi
 
 - `shared/dexcom/flow.test.mjs`: the protocol steps against a scripted sensor (`fake-sensor.mjs`). That sensor checks our J-PAKE proofs as `client`, the challenge MACs and the ECDSA signature.
 - `shared/dexcom/client.test.mjs`: `dexcom-client.js` itself, with the BLE library, storage and timers replaced by the mocks in `test-mocks/`. It covers first pairing, reconnect, backfill, kick while busy, park mid-scan, a rejected stored key and the wrong-code pause.
+- `shared/session.test.mjs`: the real `shared/session.js` on in-memory storage and files. A 63 s advert phase survives the live file, along with the service's "No glucose" time and the page's relaunch time.
+- `shared/relaunch-timing.test.mjs`: the next advert, the page's and the service's relaunch delays (exactly one service tick per advert), the minute-tick scan start (1–61 s before the advert for any tick offset), and the notification cooldown.

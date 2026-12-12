@@ -1,6 +1,7 @@
 import { LocalStorage } from '@zos/storage'
 import { writeFileSync, readFileSync, rmSync } from '@zos/fs'
 import { trace } from './trace'
+import { normalizeUnit, UNIT_MMOL } from './units'
 
 const SETTINGS_FILE = 'libreSettings.json'
 const SETTINGS_TMP = 'libreSettings.tmp'
@@ -137,7 +138,8 @@ function normalizeAlarmSide(side, fallback, lo, hi) {
   const src = side && typeof side === 'object' ? side : {}
   const sound = src.sound != null ? !!src.sound : !!fallback.sound
   return {
-    mmol: Math.round(clampNum(src.mmol != null ? src.mmol : fallback.mmol, lo, hi) * 10) / 10,
+    // 0.01 so a threshold set in mg/dL round-trips exactly.
+    mmol: Math.round(clampNum(src.mmol != null ? src.mmol : fallback.mmol, lo, hi) * 100) / 100,
     enabled: src.enabled != null ? !!src.enabled : sound,
     sound: sound,
     duration: Math.round(clampNum(src.duration != null ? src.duration : fallback.duration, 1, 10))
@@ -174,7 +176,8 @@ function parseSettings(raw) {
     if (!o || typeof o !== 'object') return null
     return {
       alarms: normalizeAlarms(o.alarms, false),
-      chartWindow: normalizeChartWindow(o.chartWindow)
+      chartWindow: normalizeChartWindow(o.chartWindow),
+      unit: normalizeUnit(o.unit)
     }
   } catch (e) {
     return null
@@ -204,7 +207,8 @@ function readFromLocalStorage() {
   }
   const out = {
     alarms: normalizeAlarms(legacyAlarms, false),
-    chartWindow: legacyWin
+    chartWindow: legacyWin,
+    unit: UNIT_MMOL
   }
   if (hadLegacy) {
     writeSettingsFile(out)
@@ -246,7 +250,9 @@ function saveSettings(next) {
       '/' +
       next.alarms.high.duration +
       's win=' +
-      next.chartWindow
+      next.chartWindow +
+      ' unit=' +
+      next.unit
   )
   return next
 }
@@ -285,4 +291,15 @@ export function setChartWindow(idx) {
   const w = normalizeChartWindow(idx)
   saveSettings({ ...s, chartWindow: w })
   return w
+}
+
+export function getGlucoseUnit() {
+  return loadSettings().unit
+}
+
+export function setGlucoseUnit(unit) {
+  const s = loadSettings()
+  const u = normalizeUnit(unit)
+  saveSettings({ ...s, unit: u })
+  return u
 }

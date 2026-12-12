@@ -1,12 +1,12 @@
 {
   "name": "amaz-cgm",
-  "version": "1.9.2",
+  "version": "1.9.3",
   "license": "GPL-3.0-or-later",
   "private": true,
   "type": "module",
   "description": "AmazCGM: Zepp OS app for CGM sensors with direct BLE streaming on Amazfit watches",
   "scripts": {
-    "test": "node shared/crypto.test.mjs && node shared/chart-ticks.test.mjs && node shared/dexcom/bn.test.mjs && node shared/dexcom/crypto.test.mjs && node shared/dexcom/flow.test.mjs && node shared/dexcom/client.test.mjs && node shared/sensor-config.test.mjs",
+    "test": "node shared/crypto.test.mjs && node shared/chart-ticks.test.mjs && node shared/dexcom/bn.test.mjs && node shared/dexcom/crypto.test.mjs && node shared/dexcom/flow.test.mjs && node shared/dexcom/client.test.mjs && node shared/sensor-config.test.mjs && node shared/session.test.mjs && node shared/relaunch-timing.test.mjs && node shared/units.test.mjs",
     "preview": "zeus preview",
     "build": "zeus build",
     "release": "bash scripts/release.sh"

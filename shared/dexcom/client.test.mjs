@@ -124,6 +124,13 @@ check('link torn down', !t.ble.connected && t.ble.calls.includes('destroyProfile
 check('screen released', t.events.awake[t.events.awake.length - 1] === false)
 check('advert phase stored', mock.phase >= 0)
 check('next wake planned', t.client.retryDueAt() > Date.now() + 60000)
+// 11 Dec: a lost phase meant a new scan 15 s after each reading. With the
+// phase, the next scan starts ~10 s before the next advert, ~290 s later.
+{
+  const left = t.client.retryDueAt() - Date.now()
+  check('next scan waits for the next advert', left > 240000 && left <= 290000)
+  check('next scan logged with the phase', traceLines.some((l) => /^dex next scan in \d+s \(phase \d+s\)$/.test(l)))
+}
 check('linked after reading', t.client.isLinked())
 
 // 2. Same sequence again: stored key, no J-PAKE, no second delivery.
@@ -1166,6 +1173,70 @@ mock.phase = -1
   const tail = traceLines.slice(from)
   check('unknown address: 07 unanswered logged', tail.includes('dex 07 stalled after mstPair: watch holds an old bond'))
   check('unknown address: no pause, not marked, retry planned', !mock.state.bondStale && !mock.bondedMacs.includes('aa:bb:cc:dd:ee:ff') && t.client.retryDueAt() > 0)
+  t.client.stop()
+}
+
+// 41. 11 Dec evening: with the screen off the sleep timer fired 17 s to over
+// 3 minutes late and the scan began after the ~6.5 s advert. The minute tick
+// (on time) starts the scan just before the advert; an overdue scan window is
+// ended by the tick; a scan that finds the sensor at once does not move the
+// phase (20:11: 62 s became 69 s).
+mock.phase = -1
+{
+  const { nextBroadcastIn } = await import('../relaunch-timing.js')
+  const key = new Uint8Array(16).fill(22)
+  mock.state = { code: '1234', serial: '', slot: 3, keyHex: hexs(key), owned: true, pairGen: 2 }
+  t = await setup('1234', { code: '1234', key, bonded: true, egv: makeEgv({ txTime: 3000, seq: 10, age: 5, glucose: 123 }) })
+  t.client.connect()
+  await advertiseAndSettle(t)
+  check('tick: first reading learns the phase', t.events.glucose.length === 1 && mock.phase >= 0)
+  const phase = mock.phase
+  const realNow = Date.now
+  const advertAt = realNow() + nextBroadcastIn(realNow(), phase)
+  const shiftTo = (at) => {
+    const off = at - realNow()
+    Date.now = () => realNow() + off
+  }
+  const from = traceLines.length
+  const scans = t.ble.count('startScan')
+  try {
+    // The tick 61.5 s before the advert leaves it to the next tick.
+    shiftTo(advertAt - 61500)
+    Time.cb()
+    check('tick 61.5 s before the advert: no scan yet', !t.client.isBusy() && t.ble.count('startScan') === scans)
+    // The next tick, 1.5 s before the advert, starts the scan.
+    shiftTo(advertAt - 1500)
+    Time.cb()
+    await until(() => t.ble.scanning)
+    check('tick 1.5 s before the advert starts the scan', traceLines.slice(from).includes('dex minute start, advert in 2s'))
+    // Found at once: the sensor was already advertising; the phase stays.
+    t.sensor.set({ egv: makeEgv({ txTime: 3300, seq: 11, age: 5, glucose: 125 }) })
+    t.ble.advertise(ADVERT)
+    await until(() => !t.client.isBusy() && !t.ble.scanning)
+    check('tick start reads glucose', t.events.glucose.length === 2 && t.events.glucose[1].mgdl === 125)
+    check('found at once: phase not moved', mock.phase === phase)
+
+    // A scan whose window timer is late: the tick ends it.
+    const stops = traceLines.length
+    t.client.kick()
+    await until(() => t.ble.scanning)
+    shiftTo(Date.now() + 2 * 60000)
+    Time.cb()
+    await until(() => !t.client.isBusy() && !t.ble.scanning)
+    check('late scan window ended by the tick', traceLines.slice(stops).includes('dex scan timer late, stopping'))
+    check('after the stop the next advert is planned', t.client.retryDueAt() > 0 && t.ble.count('startScan') === scans + 2)
+
+    // A scan that runs before the sensor is found still dates the advert.
+    t.client.kick()
+    await until(() => t.ble.scanning)
+    shiftTo(Date.now() + 7000)
+    t.sensor.set({ egv: makeEgv({ txTime: 3600, seq: 12, age: 5, glucose: 127 }) })
+    t.ble.advertise(ADVERT)
+    await until(() => !t.client.isBusy() && !t.ble.scanning)
+    check('found after a running scan: phase learned again', t.events.glucose.length === 3 && mock.phase !== phase)
+  } finally {
+    Date.now = realNow
+  }
   t.client.stop()
 }
 

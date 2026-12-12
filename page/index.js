@@ -150,13 +150,19 @@ import {
   saveBleStuckAt,
   getAlarms,
   setAlarms,
+  getGlucoseUnit,
+  setGlucoseUnit,
   getNoticeAccepted,
   setNoticeAccepted,
   getUserStopped,
   setUserStopped,
   clearDexcomPauses,
-  releaseWatchBond
+  releaseWatchBond,
+  loadAdvertPhase,
+  loadDexRelaunchAt,
+  saveDexRelaunchAt
 } from '../shared/session'
+import { relaunchDelayS, UNKNOWN_PHASE_RELAUNCH_S } from '../shared/relaunch-timing'
 import {
   zoneForMmol,
   postGlucoseAlarm,
@@ -166,6 +172,20 @@ import {
   buzz
 } from '../shared/alarms'
 import { applyCalFit } from '../shared/cal-fit'
+import {
+  MGDL_PER_MMOL,
+  UNIT_MGDL,
+  UNIT_MMOL,
+  fmtGlucose,
+  fmtDelta,
+  fmtStep,
+  isMgdl,
+  stepDeltas,
+  stepGlucose,
+  toMgdl,
+  chartTicks,
+  unitLabel
+} from '../shared/units'
 import { fitScaleTicks } from '../shared/chart-ticks'
 import {
   startSensorService,
@@ -186,6 +206,8 @@ import {
   FACE_TREND_SIZE,
   FACE_TREND_GAP,
   FACE_SUB,
+  FACE_SUB_SIZE,
+  FACE_SUB_MIN_SIZE,
   FACE_BAT_BODY,
   FACE_BAT_CAVITY,
   FACE_BAT_FILL,
@@ -197,9 +219,9 @@ import {
   fmtFaceDate
 } from './face.layout.js'
 
-function fmtMmol(mmol) {
-  if (!mmol) return '—'
-  return mmol.toFixed(1)
+/** Glucose in the user's unit ("5.6" or "101"). */
+function fmtGlu(mmol) {
+  return fmtGlucose(mmol, getGlucoseUnit())
 }
 
 function fmtAge(minutes) {
@@ -307,7 +329,6 @@ function holdScreen(on) {
 
 const DELTA_MIN_MS = 4.5 * 60 * 1000
 const DELTA_MAX_MS = 20 * 60 * 1000
-const MGDL_PER_MMOL = 18.0182
 
 function roundTenth(n) {
   return Math.round(Number(n) * 10) / 10
@@ -357,9 +378,10 @@ function trendFromHistory(current, at) {
   const cur = roundTenth(current)
   const prev = roundTenth(ref.mmol)
   const minutes = Math.max(0.1, (now - ref.at) / 60000)
-  const d = cur - prev
-  const delta =
-    (d === 0 ? '+0.0' : (d > 0 ? '+' : '') + d.toFixed(1)) + ' mmol/L / 5m'
+  const unit = getGlucoseUnit()
+  // Difference of the shown values, so the delta matches what the user sees.
+  const d = isMgdl(unit) ? (toMgdl(current) - toMgdl(ref.mmol)) / MGDL_PER_MMOL : cur - prev
+  const delta = fmtDelta(d, unit) + ' ' + unitLabel(unit) + ' / 5m'
   return { arrow: slopeArrow(cur, prev, minutes), delta: delta }
 }
 
@@ -561,6 +583,11 @@ Page(
         )
       } catch (e) {}
       this.clearRelaunchTimer()
+      // The page is open: a Dexcom relaunch alarm from the last close is
+      // cancelled above, so the service no longer waits for it.
+      try {
+        if (loadDexRelaunchAt()) saveDexRelaunchAt(0)
+      } catch (e) {}
       this.touchUiAlive()
       try {
         markAppOpen()
@@ -649,11 +676,12 @@ Page(
       const lp = String(this.launchParams || '')
       const fromSvc = lp.indexOf('svc') >= 0
       const fromSelf = lp.indexOf('self') >= 0
+      const fromDex = lp.indexOf('dex') >= 0
       try {
         resetTraceSession()
         trace(
           (fresh ? 'launch fresh' : 'launch relaunch') +
-            (fromSvc ? ' svc' : fromSelf ? ' self' : '')
+            (fromSvc ? ' svc' : fromSelf ? ' self' : fromDex ? ' dex' : '')
         )
         if (fresh) {
           const now = Date.now()
@@ -805,7 +833,7 @@ Page(
         this.lastAt ? Math.max(0, Math.floor((Date.now() - this.lastAt) / 60000)) : 0
       const zoneColor = err ? COLORS.bad : glucoseColor(mmol)
       const color = stale ? COLORS.muted : zoneColor
-      const text = err ? 'err' : fmtMmol(mmol)
+      const text = err ? 'err' : fmtGlu(mmol)
       const trend = err || !mmol ? { arrow: '', delta: '' } : trendFor(mmol, this.lastAt, this.lastRate)
       const arrowSrc = trend.arrow ? trendSrc(trend.arrow, trendColorKey(zoneColor)) : ''
       return { mmol, err, stale, ageMin, zoneColor, color, text, trend, arrowSrc }
@@ -828,9 +856,8 @@ Page(
       if (key === this.lastFaceKey) return
       this.lastFaceKey = key
       const v = this.readingView()
-      // Minimal look: white in range, zone colour only when out of range.
-      let gluColor = v.color
-      if (!v.stale && !v.err && v.zoneColor === COLORS.ok) gluColor = COLORS.text
+      // Same zone colours as the chart view: green in range.
+      const gluColor = v.color
       const arrow = v.stale ? '' : v.arrowSrc
       const textW = textWidth(v.text, FACE_GLU_SIZE)
       const groupW = textW + (arrow ? FACE_TREND_GAP + FACE_TREND_SIZE : 0)
@@ -871,7 +898,20 @@ Page(
         } catch (e) {}
       }
       const sub = this.faceSubText(v)
-      setText(this.faceSubW, sub.text, sub.color)
+      this.paintFaceSub(sub.text, sub.color)
+    },
+
+    /** Delta line at full size; long status text shrinks until it fits. */
+    paintFaceSub(text, color) {
+      let size = FACE_SUB_SIZE
+      while (size > FACE_SUB_MIN_SIZE && textWidth(text, size) > FACE_SUB.w) size -= sp(2)
+      if (this.faceSubW && size !== this.lastFaceSubSize) {
+        try {
+          this.faceSubW.setProperty(prop.MORE, { text_size: size })
+          this.lastFaceSubSize = size
+        } catch (e) {}
+      }
+      setText(this.faceSubW, text, color)
     },
 
     faceSubText(v) {
@@ -950,7 +990,10 @@ Page(
       this.batteryPctW = mkDetail(widget.TEXT, BATTERY_PCT)
       this.glucoseW = mkDetail(widget.TEXT, GLUCOSE)
       this.trendW = null
-      this.unitW = mkDetail(widget.TEXT, UNIT_FALLBACK)
+      this.unitW = mkDetail(widget.TEXT, {
+        ...UNIT_FALLBACK,
+        text: isMgdl(getGlucoseUnit()) ? 'mg/dL' : UNIT_FALLBACK.text
+      })
       this.deltaW = mkDetail(widget.TEXT, DELTA)
       this.initChart()
       this.statusW = mkDetail(widget.TEXT, STATUS)
@@ -1135,6 +1178,19 @@ Page(
             (at ? Math.round((Date.now() - at) / 1000) : -1) +
             's'
         )
+      } catch (e) {}
+      // Dexcom only (Libre keeps its held client, as in 1.8.6). Not while a
+      // pause waits for Connect or a Sync: the client then plans nothing.
+      try {
+        const c = this.pageClient
+        if (
+          c &&
+          c.kind === 'dexcom' &&
+          getSessionWanted() &&
+          ((c.isBusy && c.isBusy()) || (c.retryDueAt && c.retryDueAt() > 0))
+        ) {
+          this.armDexRelaunchAlarm()
+        }
       } catch (e) {}
       try {
         flushTrace()
@@ -1373,6 +1429,7 @@ Page(
         const g = menuRow(i, item.tone)
         const row = {
           bg: null,
+          label: null,
           sub: null,
           geom: g.bg,
           normalColor: g.normalColor,
@@ -1380,8 +1437,12 @@ Page(
         }
         try {
           row.bg = make(widget.FILL_RECT, g.bg)
-          make(widget.TEXT, { ...g.label, text: item.label })
-          row.sub = make(widget.TEXT, { ...g.sub, text: item.sub || '' })
+          if (item.single) {
+            row.label = make(widget.TEXT, { ...g.single, text: item.label })
+          } else {
+            row.label = make(widget.TEXT, { ...g.label, text: item.label })
+            row.sub = make(widget.TEXT, { ...g.sub, text: item.sub || '' })
+          }
           const hit = make(widget.TEXT, g.hit)
           this.bindRowPress(list, row, hit, () => onClick(item, i))
         } catch (e) {}
@@ -1490,7 +1551,9 @@ Page(
               ? serial
               : 'Bluetooth from AmazCGM for Android',
         rangeSub: winH + ' hours',
-        alarmsSub: fmtMmol(alarms.low.mmol) + ' – ' + fmtMmol(alarms.high.mmol) + ' mmol/L',
+        alarmsSub:
+          fmtGlu(alarms.low.mmol) + ' – ' + fmtGlu(alarms.high.mmol) + ' ' + unitLabel(getGlucoseUnit()),
+        unitLabel: 'Units - ' + unitLabel(getGlucoseUnit()),
         calSub: fit && fit.n > 0 ? 'Active · n=' + fit.n : 'Blood glucose ref',
         infoSub: serial ? serial + ' · #' + getUnlockCount() : 'Sensor & status',
         logSub:
@@ -1554,8 +1617,9 @@ Page(
             return
           }
           for (let i = 0; i < items.length; i++) {
-            const sub = list.rows[i] && list.rows[i].sub
-            if (sub) sub.setProperty(prop.TEXT, items[i].sub || '')
+            const row = list.rows[i]
+            if (row && row.label) row.label.setProperty(prop.TEXT, items[i].label || '')
+            if (row && row.sub) row.sub.setProperty(prop.TEXT, items[i].sub || '')
           }
         } catch (e) {}
       }, Math.max(50, wait))
@@ -1570,6 +1634,7 @@ Page(
       else if (id === 'sync') this.syncFromScanner()
       else if (id === 'range') this.openTimeframe()
       else if (id === 'alarms') this.openAlarms()
+      else if (id === 'units') this.toggleUnit()
       else if (id === 'cal') this.openCalibrate()
       else if (id === 'info') this.openInfo()
       else if (id === 'log') this.sendLog()
@@ -1581,6 +1646,20 @@ Page(
       }
       else if (id === 'nearby') this.openNearby()
       else if (id === 'back') this.closeSettings()
+    },
+
+    /** mmol/L <-> mg/dL. Values stay stored in mmol; only the display changes. */
+    toggleUnit() {
+      const next = setGlucoseUnit(isMgdl(getGlucoseUnit()) ? UNIT_MMOL : UNIT_MGDL)
+      showToast({ text: 'Units: ' + unitLabel(next) })
+      // Force both views to repaint their text in the new unit.
+      this.lastFaceKey = null
+      this.lastPaintAt = null
+      this.lastPaintMmol = null
+      this.lastGlucoseText = null
+      this.lastDeltaText = null
+      this.chartDirty = true
+      this.refreshMenu()
     },
 
     /** Devices the last sync saw, for diagnosing "Not found" without a log. */
@@ -1806,13 +1885,16 @@ Page(
       make(widget.TEXT, layout.label)
       this.alarmValW[key] = make(widget.TEXT, {
         ...layout.value,
-        text: fmtMmol(a.mmol)
+        text: fmtGlu(a.mmol)
       })
+      const deltas = stepDeltas(getGlucoseUnit())
       for (let i = 0; i < layout.steps.length; i++) {
-        const step = layout.steps[i]
+        const delta = deltas[i]
         make(widget.BUTTON, {
-          ...step,
-          click_func: () => this.stepAlarmMmol(key, step.delta)
+          ...layout.steps[i],
+          text: fmtStep(delta),
+          delta: delta,
+          click_func: () => this.stepAlarmMmol(key, delta)
         })
       }
       this.alarmSoundW[key] = this.createAlarmSoundBtn(make, key, layout.sound, !!a.sound)
@@ -1849,7 +1931,7 @@ Page(
     stepAlarmMmol(key, delta) {
       const cur = getAlarms()[key]
       const next = {}
-      next[key] = { mmol: Math.round((Number(cur.mmol) + Number(delta)) * 10) / 10 }
+      next[key] = { mmol: stepGlucose(cur.mmol, delta, getGlucoseUnit()) }
       const alarms = setAlarms(next)
       if (alarms[key].mmol === cur.mmol) showToast({ text: 'Limit reached' })
       const keys = ['low', 'high']
@@ -1857,7 +1939,7 @@ Page(
         const k = keys[i]
         try {
           if (this.alarmValW && this.alarmValW[k]) {
-            this.alarmValW[k].setProperty(prop.TEXT, fmtMmol(alarms[k].mmol))
+            this.alarmValW[k].setProperty(prop.TEXT, fmtGlu(alarms[k].mmol))
           }
         } catch (e) {}
       }
@@ -2110,21 +2192,24 @@ Page(
       add(
         createWidget(widget.TEXT, {
           ...CAL_SENSOR,
-          text: 'Sensor ' + fmtMmol(rawMmol)
+          text: 'Sensor ' + fmtGlu(rawMmol)
         })
       )
       this.calRefW = add(
         createWidget(widget.TEXT, {
           ...CAL_REF,
-          text: fmtMmol(this.calRef)
+          text: fmtGlu(this.calRef)
         })
       )
+      const deltas = stepDeltas(getGlucoseUnit())
       for (let i = 0; i < CAL_STEPS.length; i++) {
-        const step = CAL_STEPS[i]
+        const delta = deltas[i]
         add(
           createWidget(widget.BUTTON, {
-            ...step,
-            click_func: () => this.stepCalRef(step.delta)
+            ...CAL_STEPS[i],
+            text: fmtStep(delta),
+            delta: delta,
+            click_func: () => this.stepCalRef(delta)
           })
         )
       }
@@ -2150,7 +2235,7 @@ Page(
 
     stepCalRef(delta) {
       if (!this.calOpen) return
-      let next = Math.round((Number(this.calRef) + Number(delta)) * 10) / 10
+      let next = stepGlucose(this.calRef, delta, getGlucoseUnit())
       if (next < 1) next = 1
       if (next > 30) next = 30
       if (next === this.calRef) {
@@ -2160,13 +2245,13 @@ Page(
       this.calRef = next
       try {
         if (this.calRefW) {
-          this.calRefW.setProperty(prop.TEXT, fmtMmol(this.calRef))
+          this.calRefW.setProperty(prop.TEXT, fmtGlu(this.calRef))
           return
         }
       } catch (e) {}
       this.calRefW = createWidget(widget.TEXT, {
         ...CAL_REF,
-        text: fmtMmol(this.calRef)
+        text: fmtGlu(this.calRef)
       })
       if (this.calW) this.calW.push(this.calRefW)
     },
@@ -2937,6 +3022,45 @@ Page(
       setRelaunchAlarmIds([])
     },
 
+    /**
+     * Dexcom: the page closes (Zepp OS closed it, or the screen went back to
+     * the watch face). Bluetooth runs only in the page, and the ONE+ can be
+     * read only at its advert, once every 5 minutes. 11 Dec: the service had
+     * been closed too (06:38, 08:06), nothing reopened the app, and no
+     * reading came for 48 minutes and 3 h 39 min. The page's own alarm opens
+     * it 15 s before the next advert, whatever happened to the service.
+     */
+    armDexRelaunchAlarm() {
+      if (!getSessionWanted()) return
+      this.clearRelaunchTimer()
+      const now = Date.now()
+      let phase = -1
+      try {
+        phase = loadAdvertPhase()
+      } catch (e) {}
+      let delay = relaunchDelayS(now, phase)
+      const known = delay >= 0
+      if (!known) delay = UNKNOWN_PHASE_RELAUNCH_S
+      try {
+        const id = alarmSet({ url: 'page/index', delay: delay, param: 'dex' })
+        if (id && Number(id) > 0) {
+          const n = Number(id)
+          this.relaunchAlarmId = n
+          this.relaunchArmedAt = now
+          setRelaunchAlarmId(n)
+          const list = getRelaunchAlarmIds()
+          if (list.indexOf(n) < 0) list.push(n)
+          setRelaunchAlarmIds(list)
+        }
+        saveDexRelaunchAt(now + delay * 1000)
+        trace('dex relaunch alarm in ' + delay + 's' + (known ? '' : ' (phase unknown)'))
+      } catch (e) {
+        try {
+          trace('dex relaunch alarm failed ' + (e && e.message ? e.message : e))
+        } catch (e2) {}
+      }
+    },
+
     armSelfRelaunchAlarm() {
       if (!getSessionWanted()) return
       this.clearRelaunchTimer()
@@ -3316,7 +3440,7 @@ Page(
       return {
         min: CHART_MIN,
         max: tall ? CHART_TOP_MAX : CHART_MAX,
-        ticks: tall ? CHART_TICKS_TALL : CHART_TICKS
+        ticks: chartTicks(getGlucoseUnit(), tall).values
       }
     },
 
@@ -3460,7 +3584,7 @@ Page(
           )
         } catch (e) {}
       }
-      this.updateScaleLabels(CHART_MIN, CHART_MAX, padT, innerH, CHART_TICKS)
+      this.updateScaleLabels(CHART_MIN, CHART_MAX, padT, innerH, chartTicks(getGlucoseUnit(), false).values)
       const axisW = CHART_AXIS_LABEL_W
       for (let i = 0; i < 6; i++) {
         try {
@@ -3491,6 +3615,7 @@ Page(
       const labelH = CHART_SCALE_LABEL_H
       // Only as many labels as fit without overlapping; grid lines still
       // use every tick.
+      const mgdl = isMgdl(getGlucoseUnit())
       const visible = fitScaleTicks(
         ticks || CHART_TICKS,
         min,
@@ -3520,7 +3645,7 @@ Page(
           continue
         }
         const cy = CHART.y + yAt(mmol, min, max, padT, innerH)
-        const text = String(mmol)
+        const text = mgdl ? String(toMgdl(mmol)) : String(mmol)
         let y = Math.round(cy - labelH / 2)
         let alignV = align.CENTER_V
         if (y < CHART.y) {
@@ -3859,7 +3984,7 @@ Page(
       }
       const zoneColor = sample.hasError ? COLORS.bad : glucoseColor(mmol)
       const color = stale ? COLORS.muted : zoneColor
-      const glucoseText = sample.hasError ? 'err' : fmtMmol(mmol)
+      const glucoseText = sample.hasError ? 'err' : fmtGlu(mmol)
       const trend = sample.hasError
         ? { arrow: '', delta: '' }
         : trendFor(mmol, sample.at || this.lastAt, this.lastRate)
@@ -3879,7 +4004,7 @@ Page(
           deltaText = ageMin + 'm ago'
         }
       } else if (!deltaText) {
-        deltaText = 'mmol/L'
+        deltaText = unitLabel(getGlucoseUnit())
       }
       // Recreated widgets land on top of the glucose tap layer; raise it after.
       let recreated = false

@@ -71,7 +71,7 @@ function backButton(y) {
     normal_color: COLORS.cardHi,
     press_color: COLORS.press,
     text: 'Back',
-    text_size: sp(24),
+    text_size: sp(30),
     color: COLORS.text
   }
 }
@@ -117,14 +117,16 @@ export function buildMenuItems(meta) {
     ? [{ id: 'disconnect', tone: 'danger', label: 'Disconnect', sub: m.linkSub || 'Stop the sensor link' }]
     : [{ id: 'connect', tone: 'go', label: 'Connect', sub: m.connectSub || 'No sensor · sync first' }]
   return session.concat([
-    { id: 'sync', label: 'Sync from phone', sub: m.syncSub || 'Bluetooth from AmazCGM for Android' },
+    { id: 'sync', label: 'Sync from phone', sub: m.syncSub || 'From Android app' },
     { id: 'range', label: 'Chart range', sub: m.rangeSub || '3 hours' },
     { id: 'alarms', label: 'Alarms', sub: m.alarmsSub || '3.9 – 10.0 mmol/L' },
+    // One line: the title shows the current unit; a tap switches it.
+    { id: 'units', single: true, label: m.unitLabel || 'Units - mmol/L' },
     { id: 'cal', label: 'Calibrate', sub: m.calSub || 'Blood glucose ref' },
     { id: 'info', label: 'Info', sub: m.infoSub || 'Sensor & status' },
-    { id: 'viewlog', label: 'View log', sub: 'Latest lines, on the watch' },
+    { id: 'viewlog', label: 'View log', sub: 'Latest lines' },
     { id: 'log', label: 'Send log', sub: m.logSub || 'To Zepp app → AmazCGM' },
-    { id: 'dexcom-spike', label: 'Dexcom check', sub: 'J-PAKE probe, P-256 timing' },
+    { id: 'dexcom-spike', label: 'Dexcom check', sub: 'J-PAKE / P-256 probe' },
     { id: 'nearby', label: 'Nearby devices', sub: m.nearbySub || 'Seen by the last sync' },
     { id: 'back', label: 'Back', sub: 'Return to chart' }
   ])
@@ -144,7 +146,7 @@ export function nearbyItems(sample) {
   return rows
 }
 
-const ROW_LABEL_H = Math.round(MENU_ITEM_H * 0.52)
+const ROW_LABEL_H = Math.round(MENU_ITEM_H * 0.55)
 const ROW_SUB_H = MENU_ITEM_H - ROW_LABEL_H - sp(8)
 const ROW_RADIUS = sp(26)
 
@@ -167,9 +169,21 @@ export function menuRow(i, tone) {
       w: w - sp(36),
       h: ROW_LABEL_H,
       color: t.label,
-      text_size: sp(26),
+      text_size: sp(32),
       align_h: align.CENTER_H,
       align_v: align.BOTTOM,
+      text: ''
+    },
+    // Label for a row without a subtitle: centred in the whole row.
+    single: {
+      x: sp(18),
+      y: y,
+      w: w - sp(36),
+      h: MENU_ITEM_H,
+      color: t.label,
+      text_size: sp(32),
+      align_h: align.CENTER_H,
+      align_v: align.CENTER_V,
       text: ''
     },
     sub: {
@@ -178,7 +192,7 @@ export function menuRow(i, tone) {
       w: w - sp(36),
       h: ROW_SUB_H,
       color: COLORS.muted,
-      text_size: sp(18),
+      text_size: sp(21),
       align_h: align.CENTER_H,
       align_v: align.TOP,
       text: ''
@@ -247,7 +261,7 @@ function tfChip(i, text) {
     h: TF_CHIP_H,
     radius: Math.round(TF_CHIP_H / 2),
     text: text,
-    text_size: sp(30),
+    text_size: sp(36),
     color: COLORS.text
   }
 }
@@ -379,7 +393,7 @@ function calStep(i, text, delta) {
     normal_color: COLORS.card,
     press_color: COLORS.press,
     text: text,
-    text_size: sp(23),
+    text_size: sp(30),
     color: COLORS.text,
     delta: delta
   }
@@ -405,7 +419,7 @@ export const CAL_SAVE_BTN = {
   normal_color: COLORS.button,
   press_color: COLORS.buttonPress,
   text: 'Save',
-  text_size: sp(23),
+  text_size: sp(30),
   color: COLORS.text
 }
 
@@ -418,7 +432,7 @@ export const CAL_CLEAR_BTN = {
   normal_color: COLORS.card,
   press_color: COLORS.press,
   text: 'Clear cal',
-  text_size: sp(23),
+  text_size: sp(30),
   color: COLORS.text
 }
 
@@ -433,7 +447,7 @@ const ALARM_SEC_GAP = sp(22)
 const ALARM_STEP_GAP = sp(10)
 const ALARM_STEP_W = Math.floor((CONTENT_W - ALARM_STEP_GAP * 3) / 4)
 const ALARM_LABEL_H = sp(26)
-const ALARM_VALUE_H = sp(46)
+const ALARM_VALUE_H = sp(52)
 const ALARM_SEC_H =
   ALARM_LABEL_H +
   ALARM_VALUE_H +
@@ -455,7 +469,7 @@ function alarmStep(i, text, delta, y) {
     normal_color: COLORS.card,
     press_color: COLORS.press,
     text: text,
-    text_size: sp(26),
+    text_size: sp(32),
     color: COLORS.text,
     delta: delta
   }
@@ -476,7 +490,7 @@ function alarmSection(top, label) {
       w: CONTENT_W,
       h: ALARM_LABEL_H,
       color: COLORS.muted,
-      text_size: sp(20),
+      text_size: sp(24),
       align_h: align.CENTER_H,
       text: label
     },
@@ -486,7 +500,7 @@ function alarmSection(top, label) {
       w: CONTENT_W,
       h: ALARM_VALUE_H,
       color: COLORS.text,
-      text_size: sp(38),
+      text_size: sp(44),
       align_h: align.CENTER_H,
       align_v: align.CENTER_V,
       text: ''
@@ -503,7 +517,7 @@ function alarmSection(top, label) {
       w: CONTENT_W,
       h: ALARM_ROW_H,
       radius: sp(24),
-      text_size: sp(25),
+      text_size: sp(32),
       color: COLORS.text
     },
     durMinus: {
@@ -515,7 +529,7 @@ function alarmSection(top, label) {
       normal_color: COLORS.card,
       press_color: COLORS.press,
       text: '−',
-      text_size: sp(32),
+      text_size: sp(40),
       color: COLORS.text
     },
     durText: {
@@ -524,7 +538,7 @@ function alarmSection(top, label) {
       w: durTextW,
       h: ALARM_ROW_H,
       color: COLORS.text,
-      text_size: sp(26),
+      text_size: sp(32),
       align_h: align.CENTER_H,
       align_v: align.CENTER_V,
       text: ''
@@ -538,7 +552,7 @@ function alarmSection(top, label) {
       normal_color: COLORS.card,
       press_color: COLORS.press,
       text: '+',
-      text_size: sp(32),
+      text_size: sp(40),
       color: COLORS.text
     }
   }
@@ -556,7 +570,7 @@ export const ALARM_TEST_BTN = {
   normal_color: COLORS.button,
   press_color: COLORS.buttonPress,
   text: 'Test sound',
-  text_size: sp(25),
+  text_size: sp(32),
   color: COLORS.text
 }
 
@@ -569,7 +583,7 @@ export const ALARM_BACK_BTN = {
   normal_color: COLORS.cardHi,
   press_color: COLORS.press,
   text: 'Back',
-  text_size: sp(26),
+  text_size: sp(32),
   color: COLORS.text
 }
 
