@@ -22,7 +22,7 @@ The script will:
 - check that the repo is public, the versions match, the tag is new and the tree is clean,
 - run `npm test` and `npx zeus build`,
 - write `release/AmazCGM-<ver>.zab` and its `.sha256`,
-- split the `.zab` with `scripts/make-zpk.py` into one `.zpk` per watch group (`bip-max`, `t-rex-3-pro-44`, `round-480`) in `release/zpk/`,
+- split the `.zab` with `scripts/make-zpk.py` into one `.zpk` per watch group (`bip-max`, `w390-466` for the T-Rex 3 Pro 44 mm and the Active 3 Premium, `round-480`) in `release/zpk/`,
 - push those `.zpk` files to the `packages` branch and make one `AmazCGM-<ver>-<group>-install-qr.png` per group. Each QR code points to `zpkd1://raw.githubusercontent.com/<repo>/packages/AmazCGM-<ver>-<group>.zpk` for the Zepp app's developer-mode scanner,
 - create and push the tag `v<ver>`, and publish the GitHub Release with the `.zab`, the `.sha256` and the QR codes.
 

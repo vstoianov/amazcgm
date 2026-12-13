@@ -26,7 +26,12 @@ WATCH_NAMES = {
     "balance-2": "Balance 2",
     "balance-2-xt": "Balance 2 XT",
     "active-max": "Active Max",
+    "active-3-premium": "Active 3 Premium",
 }
+
+
+# Models with a rectangular screen; a group containing one is not "round".
+RECTANGULAR = {"bip-max", "active-3-premium"}
 
 
 def copy_zip(src_bytes, patch):
@@ -77,8 +82,11 @@ def group_slug(sources, names):
     models = sorted({n for n, _ in known})
     if len(models) == 1:
         return models[0], models
+    # zeus groups by resolution class, so a group can mix round and
+    # rectangular watches (T-Rex 3 Pro 44 mm with Active 3 Premium).
     widths = sorted({sr.lstrip("w") for _, sr in known if sr})
-    return "round-" + "-".join(widths or ["mixed"]), models
+    rect = any(n in RECTANGULAR for n in models)
+    return ("w" if rect else "round-") + "-".join(widths or ["mixed"]), models
 
 
 def main():

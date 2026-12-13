@@ -1,7 +1,6 @@
 import { hexToBytes, bytesToHex, streamingUnlockPayload, factoryGlucose, crc32, utf8Bytes, utf8Text } from './crypto.js'
 import { parsePhoneAdvert, parsePhoneServiceData, matchPhoneAdvert, uuidTail, createFrameAssembler, frameBytes, advertName, isPhoneName } from './phone-frames.js'
 import { parseScanJson } from './sensor-config.js'
-import { fitCalPoints, applyCalFit, freshCalPoints, CAL_MAX_AGE_MS } from './cal-fit.js'
 
 const cases = [
   {
@@ -166,149 +165,6 @@ if (factoryGlucose(900, 3800, 0, null) !== 0) {
   console.log('factoryGlucose no cal: OK')
 }
 
-const none = fitCalPoints([])
-if (none.a !== 1 || none.b !== 0 || none.n !== 0) {
-  console.error('fit 0 points', none)
-  failed++
-} else {
-  console.log('fit 0 points: OK')
-}
-
-const one = fitCalPoints([{ s: 6.5, r: 7.8 }])
-if (one.a !== 1 || Math.abs(one.b - 1.3) > 1e-9 || one.n !== 1) {
-  console.error('fit 1 point', one)
-  failed++
-} else {
-  console.log('fit 1 point: OK')
-}
-
-const two = fitCalPoints([
-  { s: 4.0, r: 4.0 },
-  { s: 6.5, r: 7.8 }
-])
-if (two.a !== 1 || Math.abs(two.b - 0.65) > 1e-9 || two.n !== 2) {
-  console.error('fit 2 points', two)
-  failed++
-} else {
-  console.log('fit 2 points: OK')
-}
-
-const ident = fitCalPoints([
-  { s: 4, r: 4 },
-  { s: 6, r: 6 },
-  { s: 8, r: 8 }
-])
-if (Math.abs(ident.a - 1) > 1e-9 || Math.abs(ident.b) > 1e-9 || ident.n !== 3) {
-  console.error('fit 3 identity', ident)
-  failed++
-} else {
-  console.log('fit 3 identity: OK')
-}
-
-const clamped = fitCalPoints([
-  { s: 4, r: 4 },
-  { s: 6, r: 20 },
-  { s: 8, r: 36 }
-])
-if (clamped.a !== 1.25 || Math.abs(clamped.b - 12.5) > 1e-9 || clamped.n !== 3) {
-  console.error('fit clamp', clamped)
-  failed++
-} else {
-  console.log('fit clamp a=1.25: OK')
-}
-
-const narrow = fitCalPoints([
-  { s: 6.0, r: 7.0 },
-  { s: 6.5, r: 7.6 },
-  { s: 7.0, r: 8.2 }
-])
-if (narrow.a !== 1 || Math.abs(narrow.b - 1.1) > 1e-9 || narrow.n !== 3) {
-  console.error('fit 3 narrow offset-only', narrow)
-  failed++
-} else {
-  console.log('fit 3 narrow offset-only: OK')
-}
-
-const clustered = fitCalPoints([
-  { s: 6.5, r: 7.8 },
-  { s: 6.8, r: 8.2 }
-])
-if (clustered.a !== 1 || Math.abs(clustered.b - 1.35) > 1e-9 || clustered.n !== 2) {
-  console.error('fit clustered offset-only', clustered)
-  failed++
-} else {
-  console.log('fit clustered offset-only: OK')
-}
-
-const flat = fitCalPoints([
-  { s: 5, r: 6 },
-  { s: 5, r: 8 }
-])
-if (flat.a !== 1 || Math.abs(flat.b - 2) > 1e-9) {
-  console.error('fit zero variance', flat)
-  failed++
-} else {
-  console.log('fit zero variance: OK')
-}
-
-const weightedAt = 1_700_000_000_000
-const weighted = fitCalPoints(
-  [
-    { s: 6, r: 6, at: weightedAt - 16 * 60 * 60 * 1000 },
-    { s: 6, r: 8, at: weightedAt }
-  ],
-  weightedAt
-)
-if (weighted.a !== 1 || Math.abs(weighted.b - 1.6) > 1e-9 || weighted.n !== 2) {
-  console.error('fit recency weight', weighted)
-  failed++
-} else {
-  console.log('fit recency weight: OK')
-}
-
-const slopeNow = 1_700_000_000_000
-const weightedSlope = fitCalPoints(
-  [
-    { s: 4, r: 4, at: slopeNow },
-    { s: 6, r: 20, at: slopeNow },
-    { s: 8, r: 36, at: slopeNow }
-  ],
-  slopeNow
-)
-if (weightedSlope.a !== 1.25 || Math.abs(weightedSlope.b - 12.5) > 1e-9) {
-  console.error('fit weighted slope clamp', weightedSlope)
-  failed++
-} else {
-  console.log('fit weighted slope clamp: OK')
-}
-
-if (applyCalFit(6.5, { a: 1, b: 1.3 }) !== 7.8) {
-  console.error('applyCalFit 6.5+1.3')
-  failed++
-} else {
-  console.log('applyCalFit: OK')
-}
-
-const now = 1_700_000_000_000
-const aged = freshCalPoints(
-  [
-    { s: 2.3, r: 5.1, at: now - CAL_MAX_AGE_MS - 1 },
-    { s: 5.0, r: 5.2, at: now - 60 * 60 * 1000 },
-    { s: 4.0, r: 4.1, at: 0 }
-  ],
-  now
-)
-if (
-  aged.length !== 2 ||
-  aged[0].s !== 5 ||
-  aged[1].at !== 0
-) {
-  console.error('freshCalPoints age-out', aged)
-  failed++
-} else {
-  console.log('freshCalPoints age-out: OK')
-}
-
 const deepCal = { i1: 1, i2: 560, i3: 0, i4: 6768, i5: 320, i6: 6800 }
 const deepMgdl = factoryGlucose(1200, 6000, 0, deepCal)
 if (deepMgdl !== 122) {
@@ -317,51 +173,6 @@ if (deepMgdl !== 122) {
 } else {
   console.log('factoryGlucose i2=560: OK')
 }
-
-function parseUserCalJson(raw) {
-  if (!raw) return { uid: '', points: [] }
-  const o = typeof raw === 'string' ? JSON.parse(raw) : raw
-  const uid = String((o && o.uid) || '')
-  const src = o && Array.isArray(o.points) ? o.points : []
-  const points = []
-  for (let i = 0; i < src.length; i++) {
-    const p = src[i]
-    const s = Number(p && p.s)
-    const r = Number(p && p.r)
-    const at = Number(p && p.at)
-    if (Number.isFinite(s) && s > 0 && Number.isFinite(r) && r > 0) {
-      points.push({ s: s, r: r, at: Number.isFinite(at) && at > 0 ? at : 0 })
-    }
-  }
-  return { uid: uid, points: points }
-}
-
-const calJson = JSON.stringify({
-  uid: '73382A0D78007AE0',
-  points: [{ s: 6.5, r: 7.8, at: 1700000000000 }]
-})
-const roundTrip = parseUserCalJson(calJson)
-if (
-  roundTrip.uid !== '73382A0D78007AE0' ||
-  roundTrip.points.length !== 1 ||
-  roundTrip.points[0].s !== 6.5 ||
-  roundTrip.points[0].r !== 7.8 ||
-  roundTrip.points[0].at !== 1700000000000
-) {
-  console.error('user cal json round-trip', roundTrip)
-  failed++
-} else {
-  console.log('user cal json round-trip: OK')
-}
-
-const emptyImport = parseUserCalJson('{"uid":"73382A0D78007AE0","points":[]}')
-if (emptyImport.points.length !== 0) {
-  console.error('user cal empty import', emptyImport)
-  failed++
-} else {
-  console.log('user cal empty import: OK')
-}
-
 
 function check(name, ok, info) {
   if (ok) console.log(name + ': OK')

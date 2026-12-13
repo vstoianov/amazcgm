@@ -8,7 +8,7 @@ import {
   sensorLabel,
   sensorIdentity
 } from './sensor-config'
-import { fitCalPoints, applyCalFit, freshCalPoints } from './cal-fit'
+import { addKnot, applyCalAt, normalizeKnots } from './cal-fit'
 import {
   appendRawPoints,
   loadRawRange,
@@ -71,7 +71,6 @@ const UI_ALIVE_KEY = 'libreUiAliveAt'
 const FORCE_RESUME_KEY = 'libreForceResume'
 const LIVE_MAC_KEY = 'libreLiveMac'
 const CAL_KEY = 'libreCal'
-const CAL_MAX = 8
 const BLE_CONNECT_ID_KEY = 'libreBleConnectId'
 const BLE_STUCK_RUNS_KEY = 'libreBleStuckRuns'
 const BLE_PIDS_KEY = 'libreBlePids'
@@ -237,97 +236,154 @@ export function updateCalibration(cal) {
   return true
 }
 
+/** At most this many calibration epochs are kept (see pruneEpochs). */
+const CAL_EPOCHS_MAX = 64
+
 function emptyUserCal() {
-  return { uid: '', points: [] }
+  return { v: 2, epochs: [] }
 }
 
+function parseEpoch(e) {
+  const from = Number(e && e.from)
+  return {
+    from: Number.isFinite(from) && from > 0 ? from : 0,
+    uid: String((e && e.uid) || ''),
+    pts: normalizeKnots(e && e.pts)
+  }
+}
+
+/**
+ * v2: { v: 2, epochs: [{ from, uid, pts }] }, see epochAt in cal-fit.
+ * v1 ({ uid, points }) becomes one epoch from time 0, so the history already
+ * stored keeps about the values it showed before the update.
+ */
 function parseUserCal(raw) {
   if (!raw) return emptyUserCal()
   try {
     const o = typeof raw === 'string' ? JSON.parse(raw) : raw
-    const uid = String((o && o.uid) || '')
-    const src = o && Array.isArray(o.points) ? o.points : []
-    const points = []
-    for (let i = 0; i < src.length; i++) {
-      const p = src[i]
-      const s = Number(p && p.s)
-      const r = Number(p && p.r)
-      const at = Number(p && p.at)
-      if (Number.isFinite(s) && s > 0 && Number.isFinite(r) && r > 0) {
-        points.push({ s: s, r: r, at: Number.isFinite(at) && at > 0 ? at : 0 })
-      }
+    if (o && Array.isArray(o.epochs)) {
+      const epochs = o.epochs.map(parseEpoch)
+      epochs.sort((a, b) => a.from - b.from)
+      return { v: 2, epochs: epochs }
     }
-    return { uid: uid, points: points }
+    const uid = String((o && o.uid) || '')
+    const pts = normalizeKnots(o && o.points)
+    if (!uid && !pts.length) return emptyUserCal()
+    return { v: 2, epochs: [{ from: 0, uid: uid, pts: pts }] }
   } catch (e) {
     return emptyUserCal()
   }
 }
 
+let userCalCache = null
+
 function readUserCal() {
+  if (userCalCache) return userCalCache
   const fromFile = readTextFile(CAL_FILE)
-  if (fromFile) return parseUserCal(fromFile)
-  const fromStore = store.getItem(CAL_KEY)
-  if (!fromStore) return emptyUserCal()
-  const migrated = parseUserCal(fromStore)
-  if (migrated.uid || migrated.points.length) {
-    writeTextFile(CAL_FILE, JSON.stringify(migrated))
+  if (fromFile) {
+    userCalCache = parseUserCal(fromFile)
+    return userCalCache
   }
+  const migrated = parseUserCal(store.getItem(CAL_KEY))
+  if (migrated.epochs.length) writeTextFile(CAL_FILE, JSON.stringify(migrated))
+  userCalCache = migrated
   return migrated
 }
 
 function writeUserCal(data) {
-  writeTextFile(CAL_FILE, JSON.stringify(data || emptyUserCal()))
+  userCalCache = data || emptyUserCal()
+  writeTextFile(CAL_FILE, JSON.stringify(userCalCache))
 }
 
+/** Drop epochs no stored reading can use; keep the one in force at the window start. */
+function pruneEpochs(epochs, now) {
+  const cutoff = now - HISTORY_MS
+  let first = 0
+  while (first + 1 < epochs.length && epochs[first + 1].from <= cutoff) first++
+  const out = epochs.slice(first)
+  return out.length > CAL_EPOCHS_MAX ? out.slice(out.length - CAL_EPOCHS_MAX) : out
+}
+
+/**
+ * Start a new epoch at `from` (never before the last one) and save it.
+ * History keeps times in whole seconds, rounded: a reading taken just before
+ * `from` can come back up to 0.5 s later. The epoch starts after that.
+ */
+function appendEpoch(uid, pts, from) {
+  const epochs = readUserCal().epochs.slice()
+  const last = epochs.length ? epochs[epochs.length - 1] : null
+  const start = Math.round(from / 1000) * 1000 + 1
+  epochs.push({ from: last && last.from > start ? last.from : start, uid: uid, pts: pts })
+  writeUserCal({ v: 2, epochs: pruneEpochs(epochs, Date.now()) })
+}
+
+/**
+ * A previous sensor's calibration does not carry over: the first time the
+ * current sensor is seen, an empty epoch starts at its apply time. The old
+ * sensor's readings keep their calibration.
+ */
+function calEpochs() {
+  const epochs = readUserCal().epochs
+  if (!epochs.length) return epochs
+  const sensor = getSensor()
+  const uid = sensorIdentity(sensor)
+  if (epochs[epochs.length - 1].uid === uid) return epochs
+  const now = Date.now()
+  const applied = Number(sensor.appliedAt)
+  appendEpoch(uid, [], Number.isFinite(applied) && applied > 0 && applied <= now ? applied : now)
+  return readUserCal().epochs
+}
+
+/** Knots for new readings of the current sensor: the latest epoch. */
 export function getCalPoints() {
-  const data = readUserCal()
-  const uid = sensorIdentity(getSensor())
-  if (!uid || data.uid !== uid) return []
-  const src = data.points || []
-  const fresh = freshCalPoints(src)
-  if (fresh.length !== src.length) writeUserCal({ uid: uid, points: fresh })
-  return fresh
+  const epochs = calEpochs()
+  return epochs.length ? epochs[epochs.length - 1].pts : []
 }
 
+/**
+ * Add a fingerstick. It applies to readings from now on; readings already
+ * taken keep the calibration they were shown with.
+ */
 export function addCalPoint(sensorMmol, refMmol) {
   const s = Number(sensorMmol)
   const r = Number(refMmol)
   if (!Number.isFinite(s) || s <= 0 || !Number.isFinite(r) || r <= 0) return getCalFit()
-  const uid = sensorIdentity(getSensor())
-  const data = readUserCal()
-  const points = freshCalPoints(data.uid === uid ? data.points || [] : [])
-  points.push({ s: s, r: r, at: Date.now() })
-  while (points.length > CAL_MAX) points.shift()
-  writeUserCal({ uid: uid, points: points })
-  refitHistory()
+  const now = Date.now()
+  const pts = addKnot(getCalPoints(), s, r, now)
+  appendEpoch(sensorIdentity(getSensor()), pts, now)
   return getCalFit()
 }
 
+/** No calibration from now on. Earlier readings are not changed. */
 export function clearCalPoints() {
-  writeUserCal({ uid: sensorIdentity(getSensor()), points: [] })
-  refitHistory()
+  calEpochs()
+  appendEpoch(sensorIdentity(getSensor()), [], Date.now())
   return getCalFit()
 }
 
+/** { pts, n }: the knots in force now and how many. */
 export function getCalFit() {
-  return fitCalPoints(getCalPoints())
-}
-
-export function applyCalMmol(mmol) {
-  return applyCalFit(mmol, getCalFit())
+  const pts = getCalPoints()
+  return { pts: pts, n: pts.length }
 }
 
 export function exportUserCalJson() {
   return JSON.stringify(readUserCal())
 }
 
+/**
+ * Phone backup restore, onto a watch with no calibration at all. Like a new
+ * point, the restored calibration applies from now on, and only when it
+ * belongs to the current sensor.
+ */
 export function importUserCalJson(json) {
-  const incoming = parseUserCal(json)
-  if (!incoming.points.length) return getCalPoints().length
-  if (getCalPoints().length) return getCalPoints().length
-  writeUserCal(incoming)
-  refitHistory()
-  return incoming.points.length
+  const incoming = parseUserCal(json).epochs
+  if (!incoming.length || readUserCal().epochs.length) return getCalPoints().length
+  const last = incoming[incoming.length - 1]
+  const uid = sensorIdentity(getSensor())
+  if (last.uid !== uid || !last.pts.length) return 0
+  appendEpoch(uid, last.pts, Date.now())
+  return getCalPoints().length
 }
 
 function applyDexcomScan(incoming, raw) {
@@ -684,12 +740,14 @@ function unpackLegacyHistory(raw) {
   }
 }
 
-function toReading(rawPt, fit) {
+/** A stored raw point as shown: calibrated with the epoch in force at its own time. */
+function toReading(rawPt, epochs) {
   const raw = Number(rawPt.rawMmol != null ? rawPt.rawMmol : rawPt.mmol) || 0
   const hasError = !!rawPt.hasError
-  const mmol = hasError ? raw : applyCalFit(raw, fit)
+  const at = Number(rawPt.at) || 0
+  const mmol = hasError ? raw : applyCalAt(raw, epochs, at)
   return {
-    at: Number(rawPt.at) || 0,
+    at: at,
     mmol: mmol,
     rawMmol: raw,
     wearMinutes: Number(rawPt.wearMinutes) || 0,
@@ -750,10 +808,10 @@ export function loadHistory(fromMs) {
   return historyCache
 }
 
-function rawToReadings(rawList, fit, cutoff) {
+function rawToReadings(rawList, epochs, cutoff) {
   const list = []
   for (let i = 0; i < rawList.length; i++) {
-    const r = toReading(rawList[i], fit)
+    const r = toReading(rawList[i], epochs)
     if (r.mmol > 0 && r.at >= cutoff) list.push(r)
   }
   return list
@@ -763,7 +821,7 @@ function extendHistoryBack(fromIdx, now) {
   const toIdx = historyFromIdx - 1
   if (fromIdx > toIdx) return
   const cutoff = now - HISTORY_MS
-  const older = rawToReadings(loadRawRange(fromIdx, toIdx), getCalFit(), cutoff)
+  const older = rawToReadings(loadRawRange(fromIdx, toIdx), calEpochs(), cutoff)
   while (
     older.length &&
     historyCache.length &&
@@ -785,7 +843,7 @@ function extendHistoryBack(fromIdx, now) {
 function coldLoadHistory(now, fromIdx, minIdx) {
   const cutoff = now - HISTORY_MS
   const endIdx = Math.max(fromIdx, hourIndexForMs(now) + 1)
-  const fit = getCalFit()
+  const epochs = calEpochs()
   pruneExpiredSegments(now)
   let rawList = loadRawRange(fromIdx, endIdx)
   const legacyBin = readLegacyBinPoints(cutoff)
@@ -835,7 +893,7 @@ function coldLoadHistory(now, fromIdx, minIdx) {
   } catch (e) {}
   const list = []
   for (let i = 0; i < rawList.length; i++) {
-    list.push(toReading(rawList[i], fit))
+    list.push(toReading(rawList[i], epochs))
   }
   historyCache = trimHistory(list, cutoff)
   historyFromIdx = fromIdx
@@ -861,7 +919,7 @@ export function backfillHistory(points) {
   const list = loadHistory()
   const now = Date.now()
   const cutoff = now - HISTORY_MS
-  const fit = getCalFit()
+  const epochs = calEpochs()
   const toAppend = []
   for (let i = 0; i < points.length; i++) {
     const p = points[i]
@@ -886,7 +944,7 @@ export function backfillHistory(points) {
         hasError: false
       }
       toAppend.push(rawPt)
-      list.push(toReading(rawPt, fit))
+      list.push(toReading(rawPt, epochs))
     }
   }
   if (toAppend.length || pendingWrites.length) {
@@ -927,22 +985,6 @@ export function pushHistory(reading) {
   })
   historyCache = trimHistory(list, cutoff)
   return historyCache
-}
-
-/** Re-apply current user calibration across the in-memory history cache. */
-export function refitHistory() {
-  const list = loadHistory()
-  const fit = getCalFit()
-  for (let i = 0; i < list.length; i++) {
-    const r = list[i]
-    if (!r) continue
-    const raw = Number(r.rawMmol > 0 ? r.rawMmol : r.mmol)
-    if (raw > 0) {
-      r.rawMmol = raw
-      r.mmol = r.hasError ? raw : applyCalFit(raw, fit)
-    }
-  }
-  return list
 }
 
 export function loadLastReading() {
