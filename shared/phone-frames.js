@@ -11,6 +11,8 @@ export const PHONE_CONTROL = 'AC11'
 export const PHONE_DATA = 'AC12'
 export const PHONE_MAGIC_HEX = '414d5a43474d01'
 export const PHONE_SERVICE_VERSION = 1
+/** "AZ" + wire version 2: an advert-carousel frame in the scan response. */
+export const CAROUSEL_MAGIC_HEX = '415a02'
 /** Name AmazCGM for Android advertises while visible (ScanBlePeripheral.ADVERTISED_NAME). */
 export const PHONE_NAME = 'AMZCGM'
 
@@ -120,6 +122,16 @@ export function matchPhoneAdvert(device) {
   return vendor ? { crc: vendor.crc, via: 'vendor' } : null
 }
 
+/**
+ * True for any AmazCGM for Android advert: name, AC10 service, v1 marker or a
+ * carousel frame. The sensor client must skip these: carousel frames carry the
+ * scan JSON as text, sensor bleAddress included, which its MAC match would hit.
+ */
+export function isPhoneAdvert(device) {
+  if (!device) return false
+  return !!(parseCarouselFrame(device.vendor_data) || matchPhoneAdvert(device))
+}
+
 /** Short description of a scan result for the trace and the sync subtitle. */
 export function describeAdvert(device) {
   if (!device) return ''
@@ -146,6 +158,28 @@ export function parsePhoneAdvert(vendorHex) {
   if (at < 0) return null
   const crcHex = hex.slice(at + PHONE_MAGIC_HEX.length, at + PHONE_MAGIC_HEX.length + 8)
   return { crc: crcFromHex(crcHex) }
+}
+
+/**
+ * One advert-carousel frame from a scan result's vendor_data hex (wire v2,
+ * ScanFrames.carouselFrames): "AZ" 0x02, crc32 LE, then [seq][total][payload].
+ * Returns { crc, frame } with frame = Uint8Array [seq, total, ...payload], or
+ * null. Works whether or not the company ID precedes the payload.
+ */
+export function parseCarouselFrame(vendorHex) {
+  const hex = String(vendorHex || '')
+    .toLowerCase()
+    .replace(/[^0-9a-f]/g, '')
+  // The magic sits at the start, or after the company ID (and AD header).
+  const at = hex.indexOf(CAROUSEL_MAGIC_HEX)
+  if (at < 0 || at > 8 || at % 2) return null
+  const crc = crcFromHex(hex.slice(at + 6, at + 14))
+  const body = hex.slice(at + 14)
+  if (crc == null || body.length < 6 || body.length % 2) return null
+  const frame = new Uint8Array(body.length >> 1)
+  for (let i = 0; i < frame.length; i++) frame[i] = parseInt(body.substr(i * 2, 2), 16)
+  if (!frame[1] || frame[0] >= frame[1]) return null
+  return { crc, frame }
 }
 
 /** Copy notification data into a Uint8Array without any length cap. */

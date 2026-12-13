@@ -235,8 +235,8 @@ const HANDSHAKE_AWAKE_MS = 10000
 const SYNC_STALE_S = 90
 /** How long the last sync result stays as the menu subtitle. */
 const SYNC_STATE_KEEP_MS = 2 * 60 * 1000
-/** Bluetooth (max ~45 s) plus part of the Zepp fallback. */
-const SYNC_WATCHDOG_MS = 70000
+/** Bluetooth (max ~60 s: carousel, GATT try, carousel) plus part of the Zepp fallback. */
+const SYNC_WATCHDOG_MS = 80000
 /** pullScanOverBle error codes, as watch toasts. */
 const BLE_SYNC_ERROR_TEXT = {
   'ble-off': 'Bluetooth unavailable',
@@ -2613,8 +2613,22 @@ Page(
     },
 
     /** Bring the sensor link back after the phone hand-off. */
-    restartAfterSync() {
-      if (!this.syncResume || this.pageClient) return
+    restartAfterSync(gotSensor) {
+      if (this.pageClient) return
+      if (!this.syncResume) {
+        // First sync (fresh install): nothing was running, so start the
+        // sensor link now instead of waiting for Connect or the next launch.
+        // A user Disconnect still wins.
+        if (!gotSensor || getUserStopped() || !hasStoredScan()) return
+        try {
+          trace('sync start session')
+          setSessionWanted(true)
+          this.resumeSession()
+        } catch (e) {
+          trace('sync start threw ' + ((e && e.message) || ''))
+        }
+        return
+      }
       try {
         trace('sync restart')
         this.startPageClient()
@@ -2669,7 +2683,7 @@ Page(
               } catch (e) {}
               this.setSyncState('Got ' + (serial || 'sensor') + ' · Bluetooth')
               this.endSync()
-              this.restartAfterSync()
+              this.restartAfterSync(true)
               return
             }
             if (result.upToDate) {
@@ -2680,10 +2694,14 @@ Page(
               showToast({ text: 'Up to date · ' + (watch.serial || 'sensor') + ' · Bluetooth' })
               this.setSyncState('Up to date · Bluetooth')
               this.endSync()
-              this.restartAfterSync()
+              this.restartAfterSync(true)
               return
             }
-            const text = BLE_SYNC_ERROR_TEXT[result.error] || 'Bluetooth sync failed'
+            // Linked but no GATT prepare: the phone app predates the advert carousel.
+            const text =
+              result.error === 'transfer' && result.detail === 'no prepare'
+                ? 'Update AmazCGM for Android'
+                : BLE_SYNC_ERROR_TEXT[result.error] || 'Bluetooth sync failed'
             const st = result.stats || {}
             const evidence =
               result.error === 'not-found'
@@ -2733,6 +2751,7 @@ Page(
           this.applySettingsIncoming(json, 'Zepp', true)
           this.setSyncState('Used scan pasted in Zepp')
           this.endSync()
+          this.restartAfterSync(true)
         })
         .catch((e) => {
           if (!this.syncing) return

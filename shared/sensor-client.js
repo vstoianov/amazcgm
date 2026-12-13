@@ -41,6 +41,7 @@ import {
   ensureBlePermission,
   radioIsUp
 } from './ble-util.js'
+import { isPhoneAdvert } from './phone-frames'
 
 export {
   toBytes,
@@ -127,6 +128,8 @@ function isSensorAdvertisement(device, sensor) {
   const vendor = asciiFromHex(device && device.vendor_data)
   const expected = sensor && sensor.bleAddress
   if (hasLibreService(device)) return true
+  // AmazCGM for Android while visible: its advert text holds this sensor's MAC.
+  if (isPhoneAdvert(device)) return false
   if (nameMatches(name, sensor && sensor.serial) || nameMatches(vendor, sensor && sensor.serial)) {
     return true
   }

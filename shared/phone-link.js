@@ -2,6 +2,12 @@
  * Pull the activation scan straight from AmazCGM for Android on an Android phone over
  * Bluetooth LE. No Zepp app, iPhone or Wi-Fi in the path.
  *
+ * Preferred path (phone app 1.12+): the phone cycles the JSON through its scan
+ * response as advert-carousel frames, and the watch reads them while scanning,
+ * with no connection. Some watches (Active 3 Premium) connect to their own Zepp
+ * phone but never finish GATT discovery, so the connect path below stays only
+ * for phone apps that send no carousel.
+ *
  * Only run this while the sensor client is parked: ble-master keeps its
  * callbacks in statics and the watch has one GATT client at a time.
  * Never calls quit()/abortConnect(): mstOffAllCb latches the next
@@ -18,7 +24,8 @@ import {
   advertName,
   uuidTail,
   frameBytes,
-  createFrameAssembler
+  createFrameAssembler,
+  parseCarouselFrame
 } from './phone-frames'
 import { trace } from './trace'
 
@@ -29,11 +36,30 @@ const SCAN_PHASES = [
   { filter: { service_uuid: 'AC10' }, ms: 6000 }
 ]
 const SCAN_MS = SCAN_PHASES.reduce((a, p) => a + p.ms, 0)
-const TOTAL_MS = SCAN_MS + 30000
+// Carousel, then a GATT try (up to PREPARE_MS), then more carousel if GATT never prepares.
+const TOTAL_MS = SCAN_MS + 42000
 const GET_RETRY_MS = 3000
 const MAX_GET = 4
 const CCCD_FALLBACK_MS = 800
 const ACK_SETTLE_MS = 400
+/** Phone seen but no carousel frame yet: wait this long before the GATT fallback. */
+const CAROUSEL_WAIT_MS = 4000
+/** Carousel started but no new frame for this long (GATT already tried): give up. */
+const CAROUSEL_STALL_MS = 10000
+/**
+ * Some watches report an address once per scan session, so only the first
+ * carousel frame ever arrives. No new frame for PULSE_MS: restart the scan to be
+ * handed the phone's current frame again. No new frame for GATT_AFTER_MS: try the
+ * GATT transfer, which works on those watches (not on Active 3 Premium).
+ */
+const PULSE_MS = 700
+const MAX_PULSES = 80
+const CAROUSEL_GATT_AFTER_MS = 3000
+const CAROUSEL_TICK_MS = 250
+/** Linked but mstOnPrepare never fired: give up instead of waiting for TOTAL_MS. */
+const PREPARE_MS = 12000
+/** Stored scan seen: wait this long for a different (newer) scan before "up to date". */
+const UP_TO_DATE_SETTLE_MS = 2000
 
 function ble128(id) {
   return '0000' + String(id).toLowerCase() + '-0000-1000-8000-00805f9b34fb'
@@ -78,6 +104,22 @@ export function pullScanOverBle(options) {
     let wroteGet = false
     let received = false
     let ids = { ctrl: PHONE_CONTROL, data: PHONE_DATA }
+    // Advert carousel: frames of one JSON (by CRC), reassembled while scanning.
+    // One assembler per CRC: a phone can briefly air an old and a new scan at
+    // once, and interleaved frames must not reset each other.
+    const carAsms = {}
+    let carAsm = null // the assembler with most frames; truthy once a carousel is seen
+    let carScans = 0
+    let carMac = null // address the winning carousel came from, for the GATT fallback
+    let carRaw = 0 // carousel callbacks of a new scan, repeats included
+    let lastProgressAt = 0
+    let pulses = 0
+    let gattTried = false
+    let gattGen = 0
+    let ticking = false
+    let newerSeen = false
+    let upToDateArmed = false
+    let linkedAt = 0
     const timers = []
     const assembler = createFrameAssembler()
     // sample: rows for the watch's "Nearby devices" screen (the log cannot leave the watch).
@@ -109,6 +151,7 @@ export function pullScanOverBle(options) {
     const finish = (result) => {
       if (done) return
       done = true
+      if (carRaw) log('carousel raw n=' + carRaw + ' pulses=' + pulses + (gattTried ? ' gatt' : ''))
       log(
         result.json
           ? 'ok ' + result.json.length + 'b'
@@ -218,6 +261,12 @@ export function pullScanOverBle(options) {
       }
       if (profile.pair !== undefined) profile.pair = false
       status('Connecting to phone…')
+      const gen = gattGen
+      after(PREPARE_MS, () => {
+        if (ready || gen !== gattGen) return
+        if (carAsm) backToCarousel('no prepare')
+        else finish({ error: 'transfer', detail: 'no prepare' })
+      })
       ble.startListener(profile, (response) => {
         if (done) return
         if (response && response.success) {
@@ -227,8 +276,12 @@ export function pullScanOverBle(options) {
         const code = (response && response.code) || ''
         // mstBuildProfile often reports false and prepare still succeeds.
         if (code === 'PREPARE_SEEN' || code === 'BUILD_FALSE' || code === 'BUILD_OK') {
-          log('build ' + code)
+          log('build ' + code + (code === 'PREPARE_SEEN' ? ' ' + (response.message || '') : ''))
           return
+        }
+        if (code || (response && response.message)) {
+          log('prepare ' + code + ' ' + ((response && response.status) != null ? 'st ' + response.status + ' ' : '') +
+            ((response && response.message) || ''))
         }
         if (code === 'ONPREPARE_FALSE' || code === 'BUILD_THREW') {
           finish({ error: 'connect', detail: code })
@@ -239,14 +292,20 @@ export function pullScanOverBle(options) {
     const connect = (mac) => {
       log('connect ' + mac)
       status('Connecting to phone…')
+      const gen = gattGen
       let started
       try {
         // Keep the scan running until the ACL is up (see sensor-client connectMac).
         started = ble.connect(mac, (result) => {
-          if (done) return
+          if (done || gen !== gattGen) return
+          log(
+            'link ' + ((result && (result.connected ? 'connected' : result.status)) || '?') +
+              (linkedAt ? ' +' + (Date.now() - linkedAt) + 'ms' : '')
+          )
           if (result && result.connected) {
             if (linked) return
             linked = true
+            linkedAt = Date.now()
             try {
               ble.stopScan()
             } catch (e) {}
@@ -255,7 +314,8 @@ export function pullScanOverBle(options) {
           }
           // Zepp re-fires the connect callback as "disconnected" during prepare.
           if (linked || (result && result.status === 'in progress')) return
-          finish({ error: 'connect', detail: (result && result.status) || 'failed' })
+          if (carAsm) backToCarousel('connect ' + ((result && result.status) || 'failed'))
+          else finish({ error: 'connect', detail: (result && result.status) || 'failed' })
         })
       } catch (e) {
         finish({ error: 'connect', detail: (e && e.message) || 'throw' })
@@ -278,12 +338,132 @@ export function pullScanOverBle(options) {
               error: 'transfer',
               detail: ready ? assembler.received() + ' frames' : 'no prepare'
             }
-          : { error: 'not-found' }
+          : carAsm
+            ? { error: 'transfer', detail: 'carousel ' + carAsm.received() + '/' + carAsm.expected() }
+            : { error: 'not-found' }
       )
     })
     after(SCAN_MS, () => {
-      if (!linked && advCrc == null) finish({ error: 'not-found' })
+      if (!linked && advCrc == null && !carAsm) finish({ error: 'not-found' })
     })
+
+    /**
+     * One advert-carousel frame. Any scan other than the stored one wins; the
+     * stored one means "up to date" only if nothing else shows up meanwhile.
+     */
+    const onCarousel = (car, device) => {
+      const hex = car.crc.toString(16)
+      if (storedCrc != null && car.crc === storedCrc) {
+        if (newerSeen || upToDateArmed) return
+        upToDateArmed = true
+        log('carousel stored crc ' + hex + ', settle')
+        after(UP_TO_DATE_SETTLE_MS, () => {
+          if (newerSeen) return
+          log('carousel up-to-date')
+          finish({ upToDate: true, crc: car.crc })
+        })
+        return
+      }
+      const key = String(car.crc)
+      let asm = carAsms[key]
+      if (!asm) {
+        asm = carAsms[key] = createFrameAssembler()
+        carScans++
+        if (upToDateArmed && !newerSeen) log('carousel newer crc ' + hex + ' over stored')
+        newerSeen = true
+        advCrc = car.crc
+        log('carousel crc ' + hex + ' n=' + car.frame[1] + (carScans > 1 ? ' scans=' + carScans : ''))
+      }
+      carRaw++
+      const before = asm.received()
+      const out = asm.add(car.frame)
+      if (asm.received() === before && !out) return
+      if (!carAsm || asm.received() >= carAsm.received()) {
+        carAsm = asm
+        carMac = device && device.dev_addr
+      }
+      lastProgressAt = Date.now()
+      log('carousel seq ' + car.frame[0] + (pulses ? ' p' + pulses : ''))
+      startTicking()
+      const n = asm.received()
+      status('Receiving ' + n + '/' + asm.expected())
+      if (!out) {
+        if (n === 1 || n % 4 === 0) log('carousel ' + n + '/' + asm.expected())
+        return
+      }
+      const crc = crc32(out)
+      if (crc !== car.crc) {
+        log('carousel crc bad ' + crc.toString(16))
+        carAsms[key] = createFrameAssembler()
+        return
+      }
+      log('carousel crc ok ' + asm.expected())
+      finish({ json: utf8Text(out), crc })
+    }
+
+    /** Restart the open scan so the firmware reports the phone's current frame again. */
+    const pulseScan = () => {
+      pulses++
+      try {
+        ble.stopScan()
+      } catch (e) {}
+      try {
+        ble.startScan(onDevice, { allow_duplicates: true, throttle_interval: 100 })
+      } catch (e) {
+        log('pulse threw ' + ((e && e.message) || ''))
+      }
+    }
+
+    /** Carousel watchdog: pulse the scan, hand over to GATT once, give up on a long stall. */
+    const tick = () => {
+      if (done) return
+      if (!matched) {
+        const idle = Date.now() - lastProgressAt
+        if (!gattTried && carMac && idle >= CAROUSEL_GATT_AFTER_MS) {
+          gattTried = true
+          log('carousel ' + carAsm.received() + '/' + carAsm.expected() + ' → gatt')
+          matched = true
+          try {
+            ble.stopScan()
+          } catch (e) {}
+          connect(carMac)
+        } else if (gattTried && idle >= CAROUSEL_STALL_MS) {
+          finish({ error: 'transfer', detail: 'carousel ' + carAsm.received() + '/' + carAsm.expected() })
+          return
+        } else if (idle >= PULSE_MS && pulses < MAX_PULSES && Date.now() - lastPulseAt >= PULSE_MS) {
+          lastPulseAt = Date.now()
+          pulseScan()
+        }
+      }
+      after(CAROUSEL_TICK_MS, tick)
+    }
+    let lastPulseAt = 0
+    const startTicking = () => {
+      if (ticking) return
+      ticking = true
+      after(CAROUSEL_TICK_MS, tick)
+    }
+
+    /** GATT gave nothing (Active 3 Premium): drop the link and go on collecting adverts. */
+    const backToCarousel = (why) => {
+      log('gatt ' + why + ', back to carousel')
+      gattGen++
+      try {
+        if (ble.destroyProfile) ble.destroyProfile()
+      } catch (e) {}
+      try {
+        if (ble.disconnect) ble.disconnect()
+      } catch (e) {}
+      linked = false
+      ready = false
+      matched = false
+      lastProgressAt = Date.now()
+      lastPulseAt = Date.now()
+      pulseScan()
+    }
+
+    // Phone matched without carousel frames: wait briefly for them, then connect.
+    let fallbackMac = null
 
     status('Looking for phone…')
     let matched = false
@@ -317,6 +497,11 @@ export function pullScanOverBle(options) {
             }
             if (stats.adverts <= 12) log('adv p' + phaseIdx + ' ' + describeAdvert(device) + ' rssi ' + device.rssi)
           }
+          const car = parseCarouselFrame(device.vendor_data)
+          if (car) {
+            onCarousel(car, device)
+            return
+          }
           let adv = matchPhoneAdvert(device)
           // Under a native filter the firmware did the matching; accept a device
           // that carries no identifying fields at all (nothing else can match the filter).
@@ -329,9 +514,9 @@ export function pullScanOverBle(options) {
               !uuidTail(device.uuid)
             if (bare) adv = { crc: null, via: 'filter-p' + phaseIdx }
           }
-          if (!adv) return
-          matched = true
-          advCrc = adv.crc
+          if (!adv || fallbackMac) return
+          fallbackMac = device.dev_addr
+          if (adv.crc != null) advCrc = adv.crc
           log(
             'found ' + device.dev_addr + ' via ' + adv.via + ' rssi ' + device.rssi +
               ' crc ' + (adv.crc == null ? '?' : adv.crc.toString(16))
@@ -340,10 +525,18 @@ export function pullScanOverBle(options) {
             finish({ upToDate: true, crc: adv.crc })
             return
           }
-          connect(device.dev_addr)
+          status('Waiting for phone data…')
+          after(CAROUSEL_WAIT_MS, () => {
+            if (carAsm || matched) return
+            // An older phone app sends no carousel: fall back to the GATT transfer.
+            log('no carousel, connect')
+            matched = true
+            connect(fallbackMac)
+          })
     }
     const startPhase = (idx) => {
-      if (done || matched) return
+      // Do not restart the scan while the phone is in view (carousel or fallback wait).
+      if (done || matched || carAsm || fallbackMac) return
       phaseIdx = idx
       stats.phase = idx
       const phase = SCAN_PHASES[idx]
@@ -352,7 +545,9 @@ export function pullScanOverBle(options) {
           ble.stopScan()
         } catch (e) {}
       }
-      const opts = { allow_duplicates: true, throttle_interval: 500 }
+      // Short throttle: carousel frames change every 250 ms on the phone, and a
+      // 500 ms throttle would only ever sample every other frame of an even count.
+      const opts = { allow_duplicates: true, throttle_interval: 100 }
       if (phase.filter) opts.filter = phase.filter
       let ok
       try {
