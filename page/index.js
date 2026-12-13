@@ -120,7 +120,6 @@ import {
   loadHistory,
   pushHistory,
   backfillHistory,
-  refitHistory,
   getHistoryDiag,
   getSessionWanted,
   hasStoredScan,
@@ -141,7 +140,6 @@ import {
   addCalPoint,
   clearCalPoints,
   getCalFit,
-  applyCalMmol,
   getCalPoints,
   exportUserCalJson,
   importUserCalJson,
@@ -171,7 +169,7 @@ import {
   stopAlertAudio,
   buzz
 } from '../shared/alarms'
-import { applyCalFit } from '../shared/cal-fit'
+import { applyCal } from '../shared/cal-fit'
 import {
   MGDL_PER_MMOL,
   UNIT_MGDL,
@@ -350,6 +348,14 @@ function findDeltaRef(current, at) {
   if (!ref) return null
   if (now - ref.at > DELTA_MAX_MS) return null
   return ref
+}
+
+/** Calibration knots for the trace: "n=2 5.1:5.6 9.8:9.2". */
+function calPtsText(fit) {
+  const pts = (fit && fit.pts) || []
+  let text = 'n=' + pts.length
+  for (let i = 0; i < pts.length; i++) text += ' ' + pts[i].s + ':' + pts[i].r
+  return text
 }
 
 function trendFor(mmol, at, rate) {
@@ -1321,10 +1327,6 @@ Page(
           const n = importUserCalJson(json)
           if (n <= 0) return
           showToast({ text: 'Calibration restored' })
-          const last = loadLastReading()
-          const raw = this.lastRawMmol || (last && last.rawMmol)
-          if (raw) this.repaintCalibrated(raw)
-          else this.drawChart()
         })
         .catch(() => {})
     },
@@ -2256,67 +2258,28 @@ Page(
       if (this.calW) this.calW.push(this.calRefW)
     },
 
-    repaintCalibrated(raw) {
-      refitHistory()
-      if (!raw) {
-        this.drawChart()
-        return
-      }
-      const mmol = applyCalMmol(raw)
-      const last = loadLastReading()
-      if (last) {
-        saveLastReading({
-          ...last,
-          mmol: mmol,
-          rawMmol: raw,
-          mgdl: Math.round(mmol * MGDL_PER_MMOL)
-        })
-      }
-      this.paintReading({
-        mmol: mmol,
-        rawMmol: raw,
-        at: (last && last.at) || this.lastAt
-      })
-      this.drawChart()
-    },
-
+    // A saved or cleared calibration applies from the next reading on. The
+    // value on screen and the history keep the calibration they were taken with.
     saveCalPoint() {
       const raw = this.calRaw
       const ref = this.calRef
       const fit = addCalPoint(raw, ref)
       this.pushCalToPhone()
-      const bText = (fit.b >= 0 ? '+' : '') + fit.b.toFixed(1)
       try {
-        trace(
-          'cal add s=' +
-            raw +
-            ' r=' +
-            ref +
-            ' -> a=' +
-            fit.a.toFixed(2) +
-            ' b=' +
-            bText +
-            ' n=' +
-            fit.n
-        )
+        trace('cal add s=' + raw + ' r=' + ref + ' -> ' + calPtsText(fit))
       } catch (e) {}
-      showToast({
-        text: 'Cal n=' + fit.n + ' a=' + fit.a.toFixed(2) + ' b=' + bText
-      })
+      showToast({ text: 'Cal n=' + fit.n + ' · from next reading' })
       this.closeCalibrate()
-      this.repaintCalibrated(raw)
     },
 
     clearUserCal() {
-      const raw = this.calRaw || this.lastRawMmol
       clearCalPoints()
       this.pushCalToPhone()
       try {
         trace('cal clear')
       } catch (e) {}
-      showToast({ text: 'Calibration cleared' })
+      showToast({ text: 'Cleared · from next reading' })
       this.closeCalibrate()
-      this.repaintCalibrated(raw)
     },
 
     closeCalibrate() {
@@ -4044,12 +4007,11 @@ Page(
     },
 
     noteCalFit(fit) {
-      const bText = (fit.b >= 0 ? '+' : '') + fit.b.toFixed(1)
-      const key = fit.a.toFixed(2) + '|' + bText + '|' + fit.n
+      const key = calPtsText(fit)
       if (key === this.lastCalFitKey) return
       this.lastCalFitKey = key
       try {
-        trace('cal fit a=' + fit.a.toFixed(2) + ' b=' + bText + ' n=' + fit.n)
+        trace('cal fit ' + key)
       } catch (e) {}
     },
 
@@ -4058,7 +4020,7 @@ Page(
       for (let i = 0; i < trend.length; i++) {
         const p = trend[i]
         if (!p || !p.mmol) continue
-        const mmol = applyCalFit(p.mmol, fit)
+        const mmol = applyCal(p.mmol, fit.pts)
         out.push({
           mmol: mmol,
           minutesAgo: p.minutesAgo,
@@ -4078,7 +4040,7 @@ Page(
         if (raw) {
           rawMmol = raw
           const fit = getCalFit()
-          mmol = applyCalFit(raw, fit)
+          mmol = applyCal(raw, fit.pts)
           mgdl = Math.round(mmol * MGDL_PER_MMOL)
           this.noteCalFit(fit)
           if (sample.trend && sample.trend.length) {
