@@ -1208,7 +1208,8 @@ mock.phase = -1
     shiftTo(advertAt - 1500)
     Time.cb()
     await until(() => t.ble.scanning)
-    check('tick 1.5 s before the advert starts the scan', traceLines.slice(from).includes('dex minute start, advert in 2s'))
+    // 1500 ms rounds to 2 s, or to 1 s once a millisecond has passed since shiftTo.
+    check('tick 1.5 s before the advert starts the scan', traceLines.slice(from).some((l) => /^dex minute start, advert in [12]s$/.test(l)))
     // Found at once: the sensor was already advertising; the phase stays.
     t.sensor.set({ egv: makeEgv({ txTime: 3300, seq: 11, age: 5, glucose: 125 }) })
     t.ble.advertise(ADVERT)
