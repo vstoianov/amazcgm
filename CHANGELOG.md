@@ -2,6 +2,16 @@
 
 All notable changes to AmazCGM are listed here. The newest version is at the top.
 
+## Unreleased
+- Libre 2+: readings come back sooner after the signal was blocked, for example after swimming. Right after leaving the water the signal is weak. Each failed connect used to cost one of the sensor's once-a-minute adverts: a 6-minute wait in one log. The watch now acts at once instead of waiting a minute:
+  - A connect that fails before the link is up is retried once at once, while the sensor is still advertising (`dc-preacl`). Before, it rebuilt Bluetooth and waited for the next advert.
+  - A real drop during login at weak signal (−85 dBm or weaker) ends the login at once (`dc-login-weak`). Before, the watch waited until the next minute.
+  - A retry due within 3 seconds starts on the current minute tick.
+  - After 13 minutes of empty scans, the watch rebuilds Bluetooth and scans again at once. Before, this could wait until the next minute when the screen was off.
+
+  Strong-signal logins, live readings and Dexcom sensors are not affected.
+- Libre 2+: readings no longer stop with **No glucose: watch Bluetooth stuck. Reboot the watch** after a login breaks off in its first second. When the sensor dropped right after the watch built its Bluetooth profile, Zepp OS kept that profile but never told the app about it. Every later login on the same connection then failed (`build false`) until the watch was rebooted. The watch now finds that profile with Zepp OS's `mstGetProfileInstance`, frees it, and logs in again on the same connection (`orphan build-false … n=1`, then `rebuild ok`). It also frees such a profile every time it resets Bluetooth (`orphan freed`).
+
 ## 1.9.4
 **Sync from phone** now reads the scan from the phone's Bluetooth adverts. This needs AmazCGM for Android 1.12 or later; with an older version the watch connects to the phone as before. Verified on the watch with a Libre 2+ (EU) and a Dexcom ONE+ sensor, including on the Amazfit Active 3 Premium.
 

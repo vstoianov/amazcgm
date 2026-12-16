@@ -184,6 +184,12 @@ export function createSensorClient(initialHooks) {
   let quietReconnects = 0
   let noIdFails = 0
   let burstTries = 0
+  // One same-MAC retry per connect attempt after a pre-ACL disconnect.
+  let preAclRetried = false
+  // Native profile names/ids this client built, to find orphaned instances
+  // (a login that drops before mstOnPrepare never hands JS the pointer).
+  const builtProfileNames = []
+  let lastProfileId = -1
   let burstTimer = null
   let bleReboots = 0
   let scanEmptyPasses = 0
@@ -294,6 +300,8 @@ export function createSensorClient(initialHooks) {
   const DROP_SUSPECT_QUIET_MS = 45000
   // Logins that fail at this signal or weaker are range, not a stuck stack.
   const WEAK_RSSI = -95
+  // A login drop at this signal or weaker, with the radio down, is real.
+  const LOGIN_WEAK_RSSI = -85
   // Treat the stream as stale after 330s (about 11 missed minutes).
   const LIVE_STALE_MS = 330000
   // Do not reconnect an ACL younger than 60s.
@@ -339,7 +347,36 @@ export function createSensorClient(initialHooks) {
     if (hooks.onStatus) hooks.onStatus(message)
   }
 
+  function freeOrphans(why, id) {
+    if (!builtProfileNames.length || !ble.freeProfileInstances) return { api: false, found: [] }
+    let res = { api: false, found: [] }
+    try {
+      res = ble.freeProfileInstances(builtProfileNames, [id, lastProfileId, 0, 1]) || res
+    } catch (e) {}
+    return res
+  }
+
+  function traceOrphans(why, res, always) {
+    if (!always && !(res && res.found && res.found.length)) return
+    try {
+      trace(
+        'orphan ' +
+          why +
+          ' api=' +
+          (res && res.api ? 1 : 0) +
+          ' n=' +
+          (res && res.found ? res.found.length : 0) +
+          (res && res.found && res.found.length ? ' p=' + res.found.join(',') : '') +
+          ' id=' +
+          lastProfileId
+      )
+    } catch (e) {}
+  }
+
   function nativeReset(why, opts) {
+    // Free a profile left by a login that dropped before prepare; resetNative
+    // cannot, because its pointer never reached JS (pids=0).
+    traceOrphans('freed', freeOrphans(why))
     let pids = 0
     if (opts && opts.freeAll) {
       try {
@@ -512,10 +549,17 @@ export function createSensorClient(initialHooks) {
     } catch (e) {}
   }
 
-  function giveUpPrepare() {
+  function giveUpPrepare(rangeDrop) {
     try {
       trace('giveUpPrepare fails=' + prepareFails)
     } catch (e) {}
+    // An orphaned profile is why builds fail; once freed, the next slot gets
+    // a clean try instead of counting toward "Reboot the watch".
+    const orphanRes = freeOrphans('give-up')
+    traceOrphans('give-up', orphanRes)
+    // Only a failed build makes a found instance an orphan; after build ok it
+    // is this login's own profile and a stuck stack must still be counted.
+    const orphanFreed = buildFalse && !!(orphanRes.found && orphanRes.found.length)
     cancelEvery(streamTick)
     streamTick = null
     cancelLater(gattTimer)
@@ -527,7 +571,9 @@ export function createSensorClient(initialHooks) {
     }
     // A sensor drop mid-login at the edge of range is not a stuck stack:
     // retry every slot instead of counting toward the 3-minute backoff.
-    const weak = !buildFalse && lastAdvertRssi != null && lastAdvertRssi <= WEAK_RSSI
+    const weak =
+      orphanFreed ||
+      (!buildFalse && (rangeDrop || (lastAdvertRssi != null && lastAdvertRssi <= WEAK_RSSI)))
     if (weak) {
       try {
         trace('prepare-weak rssi=' + lastAdvertRssi)
@@ -535,7 +581,9 @@ export function createSensorClient(initialHooks) {
     } else {
       prepareFails++
     }
-    if (buildFalse && !prepareOk) {
+    if (orphanFreed) {
+      buildFalseStreak = 0
+    } else if (buildFalse && !prepareOk) {
       buildFalseStreak++
       if (buildFalseStreak >= 2) {
         preferLongProfile = !preferLongProfile
@@ -661,7 +709,9 @@ export function createSensorClient(initialHooks) {
         const now = Date.now()
         if (now - lastWdTickAt < 5000) return
         lastWdTickAt = now
-        if (!connecting && !linkUp && retryDueAt && now >= retryDueAt + 1000) {
+        // A retry due within 3s starts now: the next tick is 60s away when
+        // the screen is off.
+        if (!connecting && !linkUp && retryDueAt && now >= retryDueAt - 3000) {
           const lateS = Math.round((now - retryDueAt) / 1000)
           try {
             if (lateS > 5) trace('wd timer-late ' + lateS + 's')
@@ -819,6 +869,7 @@ export function createSensorClient(initialHooks) {
     retryDueAt = 0
     unlockAt = 0
     burstTries = 0
+    preAclRetried = false
     // Set again by the advert this connect finds; a MAC-first connect has none.
     lastAdvertRssi = null
     handshakeAt = Date.now()
@@ -1380,6 +1431,11 @@ export function createSensorClient(initialHooks) {
       return
     }
     if (profile.pair !== undefined) profile.pair = false
+    if (profile.profile != null && builtProfileNames.indexOf(profile.profile) < 0) {
+      builtProfileNames.push(profile.profile)
+      if (builtProfileNames.length > 4) builtProfileNames.shift()
+    }
+    if (typeof profile.id === 'number') lastProfileId = profile.id
     const useShort = profile === shortProfile
     gattWrite = useShort
       ? String(sensor.writeChar || 'F001').toUpperCase()
@@ -1392,9 +1448,10 @@ export function createSensorClient(initialHooks) {
     const startedAt = Date.now()
     let settled = false
     let buildTraced = false
+    let buildFalseSeen = false
     prepareOk = false
     log('GATT login… id ' + profile.id)
-    ble.startListener(profile, (response) => {
+    const onListen = (response) => {
       if (settled || gen !== connectGen) return
       if (!response.success) {
         if (response.code === 'PREPARE_SEEN') {
@@ -1406,6 +1463,7 @@ export function createSensorClient(initialHooks) {
         // Tearing down here is the "Prepare BUILD_FALSE, Retry in 2s" loop.
         if (response.code === 'BUILD_FALSE' || response.code === 'BUILD_OK') {
           buildFalse = response.code === 'BUILD_FALSE'
+          if (buildFalse) buildFalseSeen = true
           if (!buildTraced) {
             buildTraced = true
             try {
@@ -1445,7 +1503,26 @@ export function createSensorClient(initialHooks) {
       cancelEvery(streamTick)
       streamTick = null
       communicate(sensor)
-    })
+    }
+    ble.startListener(profile, onListen)
+    // build false: the firmware still holds a profile for this connect id
+    // (a login that dropped before prepare). Free it by name/id and build
+    // again on this same link, inside the sensor's advert window.
+    if (buildFalseSeen && !settled && gen === connectGen) {
+      const res = freeOrphans('build-false', profile.id)
+      traceOrphans('build-false', res, true)
+      if (res.found && res.found.length && !settled && gen === connectGen && linkUp) {
+        buildFalseSeen = false
+        buildTraced = false
+        buildFalse = false
+        // startListener again: re-registers mstOnPrepare and the notify/CCCD
+        // sinks the destroyed instance took with it.
+        ble.startListener(profile, onListen)
+        try {
+          trace('rebuild ' + (buildFalse ? 'false' : 'ok'))
+        } catch (e) {}
+      }
+    }
     cancelEvery(streamTick)
     streamTick = every(2000, () => {
       if (settled || gen !== connectGen || !sessionWanted || dropping) {
@@ -1481,6 +1558,21 @@ export function createSensorClient(initialHooks) {
           trace('dc-build-false ' + Math.round(sinceAcl / 1000) + 's')
         } catch (e) {}
         giveUpPrepare()
+        return
+      }
+      // A real drop at the edge of range: the 20s give-up timer freezes with
+      // the screen off and the next advert slot is lost waiting for it.
+      if (
+        !prepareOk &&
+        lastAdvertRssi != null &&
+        lastAdvertRssi <= LOGIN_WEAK_RSSI &&
+        !radioIsUp(ble)
+      ) {
+        connecting = false
+        try {
+          trace('dc-login-weak ' + Math.round(sinceAcl / 1000) + 's rssi=' + lastAdvertRssi)
+        } catch (e) {}
+        giveUpPrepare(true)
         return
       }
       if (Date.now() < loginQuietUntil || waitingFirst) {
@@ -1619,6 +1711,29 @@ export function createSensorClient(initialHooks) {
     }
     if (sameProcessReconnect && !scanLive && !linkUp) {
       liveMacFails++
+    }
+    // "disconnected" before any ACL in this attempt is a failed connect at
+    // the edge of range, not a lost link. The sensor may still be inside its
+    // advert window: try the same MAC once before rebuilding BLE.
+    const preAclMac = macsToTry[macIndex] || lastLiveMac
+    if (lost && !linkUp && !kpiAclAt && !preAclRetried && preAclMac) {
+      preAclRetried = true
+      const sinceConnect = kpiConnectAt ? Date.now() - kpiConnectAt : 0
+      try {
+        trace('dc-preacl ' + Math.round(sinceConnect / 1000) + 's retry')
+      } catch (e) {}
+      cancelLater(burstTimer)
+      // retryDueAt: a timer frozen with the screen off is rescued by the
+      // minute watchdog's overdue-retry branch.
+      retryDueAt = Date.now() + 400
+      burstTimer = later(400, () => {
+        burstTimer = null
+        retryDueAt = 0
+        if (!sessionWanted || dropping || linkUp || connecting) return
+        connecting = true
+        connectMac(sensor, preAclMac)
+      })
+      return
     }
     if (lost) {
       if (!linkLostAt) linkLostAt = Date.now()
@@ -1958,7 +2073,9 @@ export function createSensorClient(initialHooks) {
             scanLive = null
             haltScan()
             connecting = false
-            rebootBle()
+            // Immediate: a 700ms timer froze with the screen off until the
+            // next minute tick.
+            rebootBle(true)
             return
           }
           try {
