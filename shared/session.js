@@ -77,6 +77,7 @@ const BLE_PIDS_KEY = 'libreBlePids'
 const NOTICE_KEY = 'libreNoticeOk'
 const USER_STOPPED_KEY = 'libreUserStopped'
 const BLE_PIDS_MAX = 8
+const SENSOR_START_KEY = 'libreSensorStart'
 
 export function getHypoMmol() {
   return getAlarms().low.mmol
@@ -202,9 +203,14 @@ function sameSensor(prev, incoming) {
   const nextDex = isDexcomSensor(incoming)
   if (prevDex || nextDex) {
     if (prevDex !== nextDex) return false
+    // As the Dexcom client: trimmed, any case, and an empty serial on either
+    // side is unknown, not different. A strict match retired the current
+    // sensor's address when a second Sync added its serial.
+    const pa = String(prev.serial || '').trim().toUpperCase()
+    const pb = String(incoming.serial || '').trim().toUpperCase()
     return (
-      String(prev.code || '') === String(incoming.code || '') &&
-      String(prev.serial || '') === String(incoming.serial || '') &&
+      String(prev.code || '').trim() === String(incoming.code || '').trim() &&
+      (!pa || !pb || pa === pb) &&
       Number(prev.sensorType) === Number(incoming.sensorType)
     )
   }
@@ -393,13 +399,15 @@ function applyDexcomScan(incoming, raw) {
   store.setItem(SCAN_KEY, raw)
   writeFileScan(raw)
   if (!same) {
-    // A new sensor: the old one's address is retired, and the watch's bond
-    // record (which belongs to the old sensor) no longer applies.
+    // A new sensor: the watch's bond record (which belongs to the old sensor)
+    // no longer applies. The old address is retired only on a new code: with
+    // the same code it is the same sensor with a corrected serial, and
+    // retiring it locked the watch out of the sensor it was meant to pair.
     let oldMac = ''
     try {
       oldMac = getDexcomState().mac
     } catch (e) {}
-    retireMac(oldMac)
+    if (!prev || String(prev.code || '').trim() !== String(incoming.code || '').trim()) retireMac(oldMac)
     clearWatchBond()
     clearDexcomState()
     // A Libre phase is a 60 s slot, a Dexcom one a 5 min slot.
@@ -997,6 +1005,23 @@ export function loadLastReading() {
   }
 }
 
+/** Libre activation time saved as { id: sensor uid, startMs }, or null. */
+export function loadSensorStart() {
+  const raw = store.getItem(SENSOR_START_KEY)
+  if (!raw) return null
+  try {
+    const v = JSON.parse(raw)
+    return v && typeof v === 'object' ? v : null
+  } catch (e) {
+    return null
+  }
+}
+
+export function saveSensorStart(id, startMs) {
+  if (!id || !(Number(startMs) > 0)) return
+  store.setItem(SENSOR_START_KEY, JSON.stringify({ id: String(id), startMs: Math.round(Number(startMs)) }))
+}
+
 export function getSessionWanted() {
   return store.getItem(WANTED_KEY) === '1'
 }
@@ -1302,6 +1327,15 @@ function retireMac(mac) {
 }
 
 const RETIRED_MAX = 3
+
+/** The retired address turned out to be the current sensor (it paired). */
+export function unretireMac(mac) {
+  const m = String(mac || '').trim().toLowerCase()
+  if (!m) return
+  const file = readBondFile()
+  const list = file.retiredMacs.filter((x) => String(x).toLowerCase() !== m)
+  if (list.length !== file.retiredMacs.length) writeBondFile({ ...file, retiredMacs: list })
+}
 
 /**
  * Connect tap: when the key that goes with the bond is gone, the user asked

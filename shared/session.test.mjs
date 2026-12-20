@@ -54,4 +54,25 @@ check('relaunch time stored', session.loadDexRelaunchAt() === 7654321)
 session.saveDexRelaunchAt(0)
 check('relaunch time cleared', session.loadDexRelaunchAt() === 0)
 
+// 19 Dec (Active Max): a second Sync of the same ONE+ retired its own
+// address, so the watch skipped the sensor it was meant to pair.
+{
+  const dex = (code, serial) => JSON.stringify({ sensorType: 769, code: code, serial: serial, mode: 'coexist' })
+  session.applyScanJson(dex('1234', ''))
+  session.saveDexcomState({ ...session.getDexcomState(), mac: '1c:c0:89:c5:03:3b', keyHex: 'ab'.repeat(16) })
+  session.saveWatchBond({ mac: '1c:c0:89:c5:03:3b', serial: '', keyHex: 'ab'.repeat(16), at: 1 })
+  session.applyScanJson(dex('1234', 'DX02EA'))
+  check('serial added on a re-Sync: same sensor, nothing retired', session.getRetiredMacs().length === 0)
+  check('serial added on a re-Sync: key and bond kept', session.getDexcomState().keyHex === 'ab'.repeat(16) && !!session.getWatchBond())
+  session.applyScanJson(dex('1234', ' dx02ea '))
+  check('serial in another case: same sensor', session.getDexcomState().mac === '1c:c0:89:c5:03:3b')
+  session.applyScanJson(dex('1234', 'DX02EB'))
+  check('new serial, same code: not retired, key cleared', session.getRetiredMacs().length === 0 && !session.getDexcomState().keyHex)
+  session.saveDexcomState({ ...session.getDexcomState(), mac: '1c:c0:89:c5:03:3b' })
+  session.applyScanJson(dex('5678', ''))
+  check('new code: the old address is retired', session.getRetiredMacs().indexOf('1c:c0:89:c5:03:3b') >= 0)
+  session.unretireMac('1C:C0:89:C5:03:3B')
+  check('unretire removes it', session.getRetiredMacs().length === 0)
+}
+
 console.log(n + ' session checks passed')

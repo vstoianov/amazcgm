@@ -2,7 +2,9 @@
 
 All notable changes to AmazCGM are listed here. The newest version is at the top.
 
-## Unreleased
+## 1.9.6
+AmazCGM now works with the Dexcom ONE+ in both modes, **Primary** and **Coexistence**. Both were verified on the watch with a live sensor. The watch no longer skips a new Dexcom sensor as an "old sensor". On the Amazfit Active 3 Premium, Dexcom readings no longer stop until **Disconnect** / **Connect**. Libre 2+ readings come back sooner after the signal was blocked, for example after swimming. The watch face now shows how much sensor life is left.
+
 - Libre 2+: readings come back sooner after the signal was blocked, for example after swimming. Right after leaving the water the signal is weak. Each failed connect used to cost one of the sensor's once-a-minute adverts: a 6-minute wait in one log. The watch now acts at once instead of waiting a minute:
   - A connect that fails before the link is up is retried once at once, while the sensor is still advertising (`dc-preacl`). Before, it rebuilt Bluetooth and waited for the next advert.
   - A real drop during login at weak signal (−85 dBm or weaker) ends the login at once (`dc-login-weak`). Before, the watch waited until the next minute.
@@ -11,6 +13,41 @@ All notable changes to AmazCGM are listed here. The newest version is at the top
 
   Strong-signal logins, live readings and Dexcom sensors are not affected.
 - Libre 2+: readings no longer stop with **No glucose: watch Bluetooth stuck. Reboot the watch** after a login breaks off in its first second. When the sensor dropped right after the watch built its Bluetooth profile, Zepp OS kept that profile but never told the app about it. Every later login on the same connection then failed (`build false`) until the watch was rebooted. The watch now finds that profile with Zepp OS's `mstGetProfileInstance`, frees it, and logs in again on the same connection (`orphan build-false … n=1`, then `rebuild ok`). It also frees such a profile every time it resets Bluetooth (`orphan freed`).
+- Dexcom ONE+: readings no longer stop after a while until **Disconnect** / **Connect**. After a few readings, every try ended with **link down** about 10 seconds after **connected**, with no reading. This was seen on an Amazfit Active 3 Premium in coexist mode.
+  - **Cause:** Zepp OS closes the app page often on this watch, sometimes in the middle of a sensor session. The Bluetooth profile and connection of that session were never freed. Every later setup then failed (`build false`, no reply from Zepp OS) until **Disconnect** / **Connect** started over.
+  - **Fix:** the watch now frees what a closed page left in Zepp OS's Bluetooth stack:
+    - each time the app starts (`resetNative boot pids=…`);
+    - when a new page takes over the sensor (`resetNative adopt …`);
+    - after any setup that failed (`resetNative setup-failed …`). The next try, five minutes later, starts clean.
+
+    The Libre client has always done this; the Dexcom client never did.
+  - Before each connection it also asks Zepp OS whether a connection to the sensor is still open (`mstGetConnIdByRemoteAddr`). If one is, it frees that connection and its profile (`stale conn … id=…`).
+  - If a profile build gets no answer from Zepp OS and there is nothing to free, the watch builds it once more 4 seconds later, on the same connection (`rebuild ok`). Zepp's own BLE library lists a profile build without a prepare reply as a known Zepp OS bug.
+  - It also frees a half-built profile that Zepp OS kept but never reported, when the sensor dropped during setup (`orphan build-false … n=1`, `orphan freed`, `orphan sweep`).
+  - **New log lines** show each step of the setup: `connected id=…` (Zepp's connection slot), `build ok` / `build false`, `prepare-ok …ms`, and `prepare none +…s` when the sensor hung up first.
+- Dexcom ONE+: an old Bluetooth bond no longer makes the watch retry every 5 minutes forever without telling the user. On an Active 3 Premium the sensor had dropped the watch's bond while the watch still kept it. Every pairing attempt then failed at the very first step: `build false`, no reply from Zepp OS, and **link down**. The login was never reached, so the existing **old Bluetooth bond** check never ran. The log ruled out connections left behind (`resetNative … pids=0`, no `stale conn`).
+  - **New log line:** `bond key=0|1 oldBond=0|1` at every session. `key=0` means the watch is pairing from scratch; `oldBond=1` means Zepp OS still keeps a bond for that sensor.
+  - **Pairing retry:** in a pairing, the 4-second rebuild now asks Zepp OS to pair as part of the setup (`rebuild pair=1 ok|false`). That gives it a chance to replace the stale key. Sessions with a stored key never ask, so they never bring up a pairing prompt.
+  - **After 3 refused pairings in a row on an address with an old bond** (`setup refused 1/3 (old bond)` …), the watch stops retrying and shows **Watch keeps an old Bluetooth bond / Factory reset the watch to pair**. **Connect** allows one more try, as before.
+- Dexcom ONE+: a new sensor is no longer skipped as an "old sensor". A second **Sync** of the same sensor (its serial added or written in another case) counted as a sensor change. That put the sensor's own address on the old-sensor list and wiped its key. The watch then ignored the sensor at every scan (`old sensor ignored`), while the Dexcom app paired with it at once. Seen on an Active Max.
+  - **Same sensor:** a Sync with the same code, and a matching or empty serial, now keeps the sensor's address, key and bond.
+  - **Old-sensor list:** an address goes on it only when the code changes.
+  - **Self-repair:** a watch that already skipped its sensor fixes itself. When a listed address shows up again at least 4 minutes after it was first seen, with no other matching sensor in between, the watch tries it once (`retired sensor probed …`).
+    - If it accepts the code, it is taken off the list (`unretired …`) and pairs.
+    - If the code is right but the slot is taken (**Phone slot taken**), it is the current sensor all the same: it comes off the list (`unretired … (slot)`) and the slot pause follows.
+    - If it refuses the code, it really is the old sensor: it stays on the list, with no **Pairing code rejected** pause, and the status says **Only the old sensor in range**. The refusal is remembered, so the address isn't tried again.
+    - The first sighting is saved on the watch at once and counts for 30 minutes. A **Sync**, a restart, or Zepp OS closing the page before the scan ends (seen every 5 minutes on an Active Max) no longer starts the count over.
+    - If the configured serial is the advert name (e.g. `DX025h`), the address is taken off the list in the first scan.
+  - **Serial added later:** a Sync that adds a serial the watch didn't have keeps the stored key and Bluetooth bond.
+  - **Log:** `old sensor ignored` now shows the advert name, and `no advert (old=1)` marks scans that saw only the old sensor.
+- Watch face: shows how much sensor time is left.
+  - **Text:** next to the watch battery, e.g. **9d 4h**. Under a day it shows **7h 20m**, under an hour **45m**, and **Ended** when the sensor has stopped.
+  - **Gauge:** on round watches a ring around the screen edge shrinks clockwise from 12 o'clock. On the Bip Max a bar under the battery row shrinks.
+  - **Colours:** both are green above 48 hours, amber from 48 to 12 hours and red under 12 hours.
+  - **Sensor life:**
+    - Dexcom ONE+: 10 days 12 hours, counted from the sensor's activation time.
+    - Libre: counted from the wear time the sensor sends with each reading. It assumes a Libre 2+ (15 days 12 hours) unless the scan from AmazCGM for Android includes the sensor's own maximum life (`maxLifeMinutes`, e.g. 14 days for a Libre 2).
+  - Until the first reading from a new sensor, the text shows **--** and the gauge is hidden.
 
 ## 1.9.4
 **Sync from phone** now reads the scan from the phone's Bluetooth adverts. This needs AmazCGM for Android 1.12 or later; with an older version the watch connects to the phone as before. Verified on the watch with a Libre 2+ (EU) and a Dexcom ONE+ sensor, including on the Amazfit Active 3 Premium.

@@ -32,7 +32,9 @@ import {
   getWatchBond,
   saveWatchBond,
   getBondedMacs,
-  getRetiredMacs
+  getRetiredMacs,
+  unretireMac,
+  getBlePids
 } from './session'
 import { DEXCOM_MODE, dexcomMode, dexcomSlot, isDexcomSensor, SENSOR_TYPE, staleAfterMs } from './sensor-config'
 import { getPause, pauseStats, setPause } from './dexcom/p256.js'
@@ -76,6 +78,14 @@ const NOTIFY_CCCD = '0100'
 
 const PERIOD_MS = 5 * 60 * 1000
 const WAKE_EARLY_MS = 10000
+// A build false that had nothing to free and got no prepare is built once
+// more. Zepp can still prepare after build false (~1 s on working watches),
+// so wait well past that; the sensor hangs up after about 10 s.
+const REBUILD_DELAY_MS = 4000
+// Pairing sessions in a row whose profile setup was refused (build false,
+// no prepare) on an address the watch keeps an old bond for: the sensor
+// dropped that bond, so Zepp OS cannot even set the link up.
+const SETUP_REFUSED_LIMIT = 3
 /** Scan window when the advert phase is known, and when it is not. */
 const SCAN_KNOWN_MS = 75000
 const SCAN_UNKNOWN_MS = PERIOD_MS + 30000
@@ -156,6 +166,16 @@ const ASSIST_PING_MS = 4000
 /** While scanning to pair, the phone link is checked this often. */
 const ASSIST_PING_EVERY_MS = 20000
 const PHONE_NEEDED = 'Open the Zepp app on the phone to pair'
+/** A probed retired address refused the code: it is the old sensor. */
+const OLD_ONLY_TEXT = 'Only the old sensor in range\nCheck the new one, then Sync'
+/** How long "a scan saw only this retired address" (state oldOnly) counts. */
+const OLD_ONLY_FRESH_MS = 30 * 60 * 1000
+/**
+ * A retired address is tried when a mark for it is at least this old: past
+ * the repeated adverts of one burst, and a full 5-minute cycle in which a
+ * real new sensor would have shown up first.
+ */
+const OLD_ONLY_MIN_MS = 240000
 /**
  * A pairing needs the phone for round 3 and the key; without it the watch
  * cannot answer the sensor in time (every attempt ends in link lost). So a
@@ -256,6 +276,18 @@ function prefixFor(s) {
 }
 
 /**
+ * Advert names known before any scan: the serial when it is written as one,
+ * and Zepp's 'default' for a device connected without a scan record.
+ */
+function advertNames(s) {
+  const out = ['default']
+  const serial = String((s && s.serial) || '').trim()
+  const up = serial.toUpperCase()
+  if (up.indexOf('DX02') === 0 || up.indexOf('DXCM') === 0) out.push(serial)
+  return out
+}
+
+/**
  * The advert name is the prefix plus a short suffix, not the printed serial.
  * A serial is used as a filter only when it is written as an advert name.
  */
@@ -318,11 +350,27 @@ export function createDexcomClient(initialHooks) {
   let pauseLogged = ''
   let missStreak = 0
   let codeRejects = 0
+  // Set while a session pairs with a retired address (scanOnce: oldOnly).
+  let probeMac = ''
   let mathHeld = false
   // Last successful reply from the phone (side service).
   let lastPhoneOkAt = 0
   // Ends the profile wait when the link drops (set while it runs).
   let profileAbort = null
+  // Connect id Zepp gave the current link (-1 unknown), for the log.
+  let connectId = -1
+  // Native GATT profile bookkeeping. A link that drops after mstBuildProfile
+  // but before mstOnPrepare leaves a profile whose pointer never reached JS;
+  // every later build on that connect id returns false (link down +10 s).
+  let lastProfileId = -1
+  let profilePrepared = true
+  // Native leftovers (profiles prepared by a page Zepp OS closed mid-session,
+  // their ACL slots) are freed once per run and after a failed setup.
+  let bootResetDone = false
+  let setupFailed = false
+  // Last setup: build false, then no prepare (see SETUP_REFUSED_LIMIT).
+  let setupRefused = false
+  let refusedStreak = 0
   // The page pauses while Zepp OS shows its "pair?" popup (uiPaused).
   let popupOpen = false
   let popupShownAt = 0
@@ -352,6 +400,82 @@ export function createDexcomClient(initialHooks) {
     try {
       trace('dex ' + text)
     } catch (e) {}
+  }
+
+  /** Profile names this client built (stored, so a restart still knows them). */
+  function profileNames(extra) {
+    const out = []
+    const add = (n) => {
+      if (n != null && n !== '' && out.indexOf(String(n)) < 0) out.push(String(n))
+    }
+    const saved = getDexcomState().profileNames
+    if (Array.isArray(saved)) saved.forEach(add)
+    if (extra) extra.forEach(add)
+    return out
+  }
+
+  function rememberProfileName(name) {
+    if (name == null || name === '') return
+    const saved = getDexcomState().profileNames
+    const list = Array.isArray(saved) ? saved.slice() : []
+    if (list.indexOf(String(name)) >= 0) return
+    list.push(String(name))
+    while (list.length > 4) list.shift()
+    patchState({ profileNames: list })
+  }
+
+  /** Find native profiles by (name, connect id) and destroy them. */
+  function freeOrphans(why, names, ids, always) {
+    let res = { api: false, found: [] }
+    if (!ble.freeProfileInstances || !names.length) return res
+    try {
+      res = ble.freeProfileInstances(names, ids) || res
+    } catch (e) {}
+    const n = res.found ? res.found.length : 0
+    if (always || n) {
+      quiet(
+        'orphan ' + why + ' api=' + (res.api ? 1 : 0) + ' n=' + n + (n ? ' p=' + res.found.join(',') : '')
+      )
+    }
+    return res
+  }
+
+  /**
+   * Free what a page that died mid-session left in Zepp's Bluetooth stack:
+   * prepared profiles (persisted pid list) and their connect ids. A held one
+   * makes every later mstBuildProfile return false with no prepare (Active 3
+   * Premium: readings until a page close, then nothing until Connect).
+   * Only with no link up.
+   */
+  /**
+   * A link Zepp OS still holds for the sensor while none of ours is up was
+   * left by a page that died: free its profiles and the link itself.
+   * easy-ble lists this as a known backend bug ("connection gets latched").
+   */
+  function freeStaleLink(mac, why) {
+    if (linkGen || !mac || !ble.connIdFor) return -1
+    const id = ble.connIdFor(mac)
+    if (id < 0) return -1
+    const res = freeOrphans('stale', profileNames(), [id])
+    let ok = false
+    try {
+      ok = ble.disconnectId ? !!ble.disconnectId(id) : false
+    } catch (e) {}
+    quiet('stale conn ' + why + ' id=' + id + ' n=' + (res.found ? res.found.length : 0) + ' dc=' + ok)
+    return id
+  }
+
+  function nativeReset(why, opts) {
+    if (linkGen || !ble.resetNative) return
+    freeStaleLink(getDexcomState().mac, why)
+    let pids = 0
+    try {
+      pids = getBlePids().length
+    } catch (e) {}
+    try {
+      ble.resetNative(opts)
+    } catch (e) {}
+    quiet('resetNative ' + why + ' pids=' + pids)
   }
 
   function alive(gen) {
@@ -662,7 +786,21 @@ export function createDexcomClient(initialHooks) {
     try {
       retired = (getRetiredMacs() || []).filter((m) => !(storedMac && macMatches(m, storedMac)))
     } catch (e) {}
-    let retiredSeen = false
+    let retiredSeen = null
+    // A retired address may be the current sensor, retired by a Sync. Its
+    // first sighting saves a mark; a sighting 4+ minutes later with nothing
+    // else matched in between tries it. The mark is saved at once and kept
+    // in the state: Zepp OS closed the page every 5 minutes, before a scan
+    // could end, and a Sync or restart makes a new client (20 Dec).
+    const st0 = getDexcomState()
+    const refused = Array.isArray(st0.oldRefused) ? st0.oldRefused : []
+    /** The saved mark { mac, at } while fresh, read at each sighting. */
+    const freshMark = () => {
+      const st = getDexcomState()
+      const at = Number(st.oldOnlyAt) || 0
+      return st.oldOnly && Date.now() - at < OLD_ONLY_FRESH_MS ? { mac: String(st.oldOnly), at: at } : null
+    }
+    const serialName = advertNames(s).length > 1 ? advertNames(s)[1] : ''
     return new Promise((resolve, reject) => {
       let done = false
       const finish = (err, device) => {
@@ -670,6 +808,12 @@ export function createDexcomClient(initialHooks) {
         done = true
         scanSettle = null
         endScan()
+        if (err && err.code === 'noadvert') {
+          if (retiredSeen) err.message = 'no advert (old=1)'
+        } else if (!err && !(device && device.retiredProbe) && getDexcomState().oldOnly) {
+          // A real match: the mark is moot. A probe keeps it until it pairs.
+          patchState({ oldOnly: '', oldOnlyAt: 0 })
+        }
         if (err) reject(err)
         else resolve(device)
       }
@@ -682,9 +826,27 @@ export function createDexcomClient(initialHooks) {
       const onDevice = (device) => {
         if (done || !alive(gen)) return
         if (retired.length && retired.some((m) => macMatches(device && device.dev_addr, m))) {
+          const old = formatMac(device && device.dev_addr).toLowerCase()
+          const name = deviceName(device) || '-'
+          if (serialName && sameText(name, serialName)) {
+            // Its name is the configured serial: this sensor, for sure.
+            unretireMac(old)
+            quiet('unretired ' + old + ' (name)')
+            finish(null, device)
+            return
+          }
+          const canProbe = refused.indexOf(old) < 0
+          const mark = canProbe ? freshMark() : null
+          if (mark && mark.mac === old && Date.now() - mark.at >= OLD_ONLY_MIN_MS) {
+            quiet('old sensor ignored ' + old + ' ' + name + ' (probe now)')
+            quiet('retired sensor probed ' + old + ' ' + name)
+            finish(null, { ...device, retiredProbe: true })
+            return
+          }
+          if (canProbe && !(mark && mark.mac === old)) patchState({ oldOnly: old, oldOnlyAt: Date.now() })
           if (!retiredSeen) {
-            retiredSeen = true
-            quiet('old sensor ignored ' + formatMac(device && device.dev_addr))
+            retiredSeen = device
+            quiet('old sensor ignored ' + old + ' ' + name + (canProbe ? ' (probe next)' : ''))
           }
           return
         }
@@ -723,6 +885,7 @@ export function createDexcomClient(initialHooks) {
         else resolve()
       }
       let started = false
+      connectId = -1
       try {
         started = ble.connect(mac, (result) => {
           if (done) {
@@ -738,6 +901,7 @@ export function createDexcomClient(initialHooks) {
             return
           }
           if (result && result.connected) {
+            if (typeof result.connect_id === 'number') connectId = result.connect_id
             if (!alive(gen)) {
               // A cancelled session's connect landed late. Drop it unless a
               // newer session already holds the link.
@@ -767,7 +931,7 @@ export function createDexcomClient(initialHooks) {
     })
   }
 
-  async function prepareProfile(gen, pairFlag) {
+  async function prepareProfile(gen, pairFlag, sensorMac, pairing) {
     lateDescs = 0
     if (ble.destroyProfile) {
       try {
@@ -788,13 +952,24 @@ export function createDexcomClient(initialHooks) {
       throw flowError('gatt', (profile && profile.error) || 'Profile failed')
     }
     profile.pair = !!pairFlag
+    if (profile.profile != null) rememberProfileName(profile.profile)
+    if (typeof profile.id === 'number') lastProfileId = profile.id
+    profilePrepared = false
+    const startedAt = Date.now()
     await new Promise((resolve, reject) => {
       let settled = false
       let timer = null
+      let buildTraced = false
+      let buildFalse = false
+      let prepareSeen = false
+      let rebuildTimer = null
+      // Any build in this setup came back false (survives the rebuild flag reset).
+      let buildSeenFalse = false
       const finish = (err) => {
         if (settled) return
         settled = true
         cancelLater(timer)
+        cancelLater(rebuildTimer)
         profileAbort = null
         if (err) reject(err)
         else resolve()
@@ -804,16 +979,74 @@ export function createDexcomClient(initialHooks) {
         finish(flowError('link', 'link lost'))
         return
       }
-      profileAbort = () => finish(flowError('link', 'link lost'))
-      ble.startListener(profile, (response) => {
+      profileAbort = () => {
+        if (!settled) quiet('prepare none +' + Math.round((Date.now() - startedAt) / 1000) + 's')
+        if (!settled && buildSeenFalse && !prepareSeen) setupRefused = true
+        finish(flowError('link', 'link lost'))
+      }
+      const onListen = (response) => {
+        if (settled) return
         if (!response.success) {
+          if (response.code === 'BUILD_FALSE' || response.code === 'BUILD_OK') {
+            if (response.code === 'BUILD_FALSE') {
+              buildFalse = true
+              buildSeenFalse = true
+            }
+            if (!buildTraced) {
+              buildTraced = true
+              quiet(response.code === 'BUILD_OK' ? 'build ok' : 'build false')
+            }
+            return
+          }
+          if (response.code === 'PREPARE_SEEN') {
+            prepareSeen = true
+            quiet('prepare seen ' + (response.message || ''))
+            return
+          }
           if (response.code === 'ONPREPARE_FALSE' || response.code === 'BUILD_THREW') {
             finish(flowError('gatt', 'Prepare ' + response.code))
           }
           return
         }
+        profilePrepared = true
+        refusedStreak = 0
+        quiet('prepare-ok ' + (Date.now() - startedAt) + 'ms')
         finish(null)
-      })
+      }
+      ble.startListener(profile, onListen)
+      // build false: Zepp still holds a profile for this connect id. Free it
+      // by name/id and build again on this same link, once.
+      if (buildFalse && !settled) {
+        // The id Zepp holds for this address: a mismatch with ours means an
+        // older link still owns the profile slot.
+        const held = ble.connIdFor ? ble.connIdFor(sensorMac) : -1
+        if (held >= 0 && held !== profile.id) quiet('build false id=' + profile.id + ' held=' + held)
+        if (pairing) quiet('build false pairing=1')
+        const ids = [profile.id, 0, 1]
+        if (held >= 0) ids.push(held)
+        const res = freeOrphans('build-false', profileNames([profile.profile]), ids, true)
+        if (res.found && res.found.length && !settled && droppedGen !== gen) {
+          buildFalse = false
+          buildTraced = false
+          ble.startListener(profile, onListen)
+        } else {
+          // Nothing to free: Zepp's prepare can miss a build ("profile creation
+          // doesn't always trigger mstOnPrepare", easy-ble). Build once more
+          // if nothing came by then.
+          rebuildTimer = later(REBUILD_DELAY_MS, () => {
+            rebuildTimer = null
+            if (settled || prepareSeen || droppedGen === gen || !alive(gen)) return
+            buildFalse = false
+            buildTraced = true
+            // A pairing asks the OS to bond anyway (io.bond): asking with the
+            // build lets Zepp OS replace a key the sensor no longer has.
+            // A stored-key session never asks (no bond prompt).
+            if (pairing) profile.pair = true
+            ble.startListener(profile, onListen)
+            quiet('rebuild' + (pairing ? ' pair=1' : '') + ' ' + (buildFalse ? 'false' : 'ok'))
+          })
+        }
+      }
       timer = later(20000, () => finish(flowError('gatt', 'GATT timeout')))
     })
     if (!alive(gen)) throw stopped()
@@ -911,6 +1144,11 @@ export function createDexcomClient(initialHooks) {
       try {
         ble.destroyProfile()
       } catch (e) {}
+    }
+    // A link that died before prepare leaves a profile JS has no pointer for.
+    if (held && !profilePrepared) {
+      freeOrphans('freed', profileNames(), [lastProfileId, 0, 1])
+      profilePrepared = true
     }
     try {
       ble.disconnect()
@@ -1099,7 +1337,8 @@ export function createDexcomClient(initialHooks) {
     if (!bond) return null
     // An empty serial in the scan means the stored one (as for the key).
     const serial = String((s && s.serial) || '').trim() ? s.serial : getDexcomState().serial
-    if (!sameText(bond.serial, serial)) return null
+    // A record saved before the serial was known matches any serial.
+    if (String(bond.serial || '').trim() && !sameText(bond.serial, serial)) return null
     // The code too (records from before it was stored have none).
     if (bond.code != null && String(bond.code) !== '' && !sameText(bond.code, s && s.code)) return null
     return bond
@@ -1231,7 +1470,8 @@ export function createDexcomClient(initialHooks) {
     const slot = dexcomSlot(s)
     // An empty code or serial in the scan does not count as a new one.
     const newCode = !!String(s.code || '').trim() && !sameText(state.code, s.code)
-    const newSerial = !!String(s.serial || '').trim() && !sameText(state.serial, s.serial)
+    // A serial added to a scan that had none is the same sensor (19 Dec).
+    const newSerial = !!String(s.serial || '').trim() && !!String(state.serial || '').trim() && !sameText(state.serial, s.serial)
     if (newCode || newSerial) {
       if (state.keyHex) quiet('key dropped: ' + (newCode ? 'new code' : 'new serial'))
       state = saveDexcomState({ code: String(s.code || ''), serial: String(s.serial || ''), slot: slot })
@@ -1239,6 +1479,7 @@ export function createDexcomClient(initialHooks) {
       // A key belongs to one slot. A mode change means pairing again.
       state = keyCleared('slot', { slot: slot })
     }
+    if (String(s.serial || '').trim() && !String(state.serial || '').trim()) state = patchState({ serial: String(s.serial) })
     quiet('mode ' + dexcomMode(s) + ' slot 0' + slot)
     if (state.keyHex && Number(state.pairGen) !== PAIR_GEN) {
       state = keyCleared('old gen', { pairGen: PAIR_GEN })
@@ -1258,6 +1499,7 @@ export function createDexcomClient(initialHooks) {
     // the sensor dropped fails once and pauses (bondstale, after pairing).
     const knownMac = String(state.mac || '').trim().toLowerCase()
     const overOldBond = !key && oldWatchBond(knownMac)
+    quiet('bond key=' + (key ? 1 : 0) + ' oldBond=' + (oldWatchBond(knownMac) ? 1 : 0))
     // A pairing without the phone cannot finish: do not build keys or scan
     // for it. The phone also makes the keys (DEX_KEYS) right after this.
     const needPhone = !key && !!hooks.onAssist
@@ -1275,8 +1517,12 @@ export function createDexcomClient(initialHooks) {
     const scanText = 'Scanning ' + prefixFor(s) + '…'
     status(scanText)
     if (needPhone) pingWhileScanning(gen, scanText)
+    probeMac = ''
     const device = await scanOnce(gen, s)
     const mac = formatMac(device && device.dev_addr)
+    // Its address is stored only once it accepts the code: an old sensor's
+    // stored address would pass every later scan.
+    if (device && device.retiredProbe) probeMac = String(mac).toLowerCase()
     // 11 Dec evening (20:11): a scan started after the advert found the
     // sensor at its own start and moved the phase from 62 s to 69 s. Only a
     // scan already running when the advert began dates it.
@@ -1291,15 +1537,33 @@ export function createDexcomClient(initialHooks) {
     // Wake the phone link now; the solve request follows within seconds.
     if (needPhone) askPhone('DEX_PING', {}, ASSIST_PING_MS)
     setAwake(true)
+    freeStaleLink(mac, 'connect')
     await connectMac(gen, mac)
     linkGen = gen
     linkedAt = Date.now()
     lastContact = linkedAt
     // The sensor now waits on every answer: maths at full speed.
     if (mathHook && getPause() === mathHook) setPause(mathHook, LINKED_SLICE_MS)
-    log('connected')
-    await prepareProfile(gen, false)
-    if (state.mac !== mac) state = patchState({ mac: mac })
+    status('connected')
+    quiet('connected' + (connectId >= 0 ? ' id=' + connectId : ''))
+    try {
+      await prepareProfile(gen, false, mac, !key)
+    } catch (e) {
+      // The profile never prepared: free the stack before the next try.
+      setupFailed = true
+      if (setupRefused && !key && oldWatchBond(mac) && !(e && e.code === 'stopped')) {
+        refusedStreak++
+        quiet('setup refused ' + refusedStreak + '/' + SETUP_REFUSED_LIMIT + ' (old bond)')
+        if (refusedStreak >= SETUP_REFUSED_LIMIT) {
+          refusedStreak = 0
+          patchState({ bondStale: String(mac).toLowerCase(), staleTry: '' })
+          quiet('old watch bond for ' + String(mac).toLowerCase() + ': setup refused')
+          throw flowError('bondstale', 'Old Bluetooth bond')
+        }
+      }
+      throw e
+    }
+    if (state.mac !== mac && !probeMac) state = patchState({ mac: mac })
 
     // A J-PAKE key counts on the sensor only once it owns the slot (0D 00,
     // 06 01 or 08 01): a key whose certificates failed was refused at the
@@ -1406,6 +1670,13 @@ export function createDexcomClient(initialHooks) {
             newKey = k
             codeRejects = 0
             accepted = true
+            if (probeMac) {
+              // The retired address is the current sensor.
+              unretireMac(probeMac)
+              quiet('unretired ' + probeMac)
+              probeMac = ''
+              state = patchState({ mac: mac, oldOnly: '', oldOnlyAt: 0 })
+            }
             state = patchState({ rejectedCode: '', keyRejected: '', slotRefused: '', bondLost: '' })
             quiet('key accepted, not yet owned')
           },
@@ -1532,6 +1803,24 @@ export function createDexcomClient(initialHooks) {
     const msg = (e && e.message) || 'Dexcom failed'
     log(msg)
     if (hooks.onDisconnected) hooks.onDisconnected()
+    if (code === 'code' && probeMac) {
+      // The probed retired address is the old sensor after all.
+      const st = getDexcomState()
+      const list = Array.isArray(st.oldRefused) ? st.oldRefused.slice(-2) : []
+      patchState({ oldRefused: list.concat([probeMac]), oldOnly: '', oldOnlyAt: 0 })
+      quiet('old sensor refused the code: ' + probeMac)
+      probeMac = ''
+      schedule(MISS_BACKOFF_MAX_MS, OLD_ONLY_TEXT)
+      return
+    }
+    if (code === 'slot' && probeMac) {
+      // The key matched (the code was right): the current sensor, whose slot
+      // is taken. Off the retired list; the slot pause follows.
+      unretireMac(probeMac)
+      quiet('unretired ' + probeMac + ' (slot)')
+      patchState({ mac: probeMac, oldOnly: '', oldOnlyAt: 0 })
+    }
+    probeMac = ''
     if (code === 'code') {
       codeRejects++
       if (codeRejects >= CODE_REJECT_LIMIT) {
@@ -1630,6 +1919,8 @@ export function createDexcomClient(initialHooks) {
     const hook = pauseHook(gen)
     mathHook = hook
     setPause(hook, MATH_SLICE_MS)
+    setupFailed = false
+    setupRefused = false
     try {
       note = await session(gen, s)
     } catch (e) {
@@ -1641,6 +1932,10 @@ export function createDexcomClient(initialHooks) {
     if (gen !== generation) return
     teardown()
     busy = false
+    if (setupFailed) {
+      setupFailed = false
+      nativeReset('setup-failed', { freeAll: true })
+    }
     if (!wanted || stopping) return
     if (err) {
       onFailure(err, s)
@@ -1679,6 +1974,13 @@ export function createDexcomClient(initialHooks) {
       setSessionWanted(true)
       armMinute()
       log('Requesting Bluetooth…')
+      // Once per run, before the first build: free what a closed page left
+      // (prepared profiles, ACL slots), and a profile orphaned mid-setup.
+      if (!bootResetDone && !busy && !linkGen) {
+        bootResetDone = true
+        nativeReset('boot', { freeAll: true })
+        freeOrphans('sweep', profileNames(advertNames(getSensor())), [0, 1, 2])
+      }
       ensureBlePermission()
         .then(() => cycle())
         .catch((err) => {
@@ -1754,10 +2056,14 @@ export function createDexcomClient(initialHooks) {
         abort()
         // Libre's resumeStale: the held object's startScan fails, so a new one first.
         rebuildBle('adopt')
+        nativeReset('adopt', { freeAll: true })
         cycle()
         return true
       }
-      if (wasOrphaned) rebuildBle('adopt')
+      if (wasOrphaned) {
+        rebuildBle('adopt')
+        nativeReset('adopt', { freeAll: true })
+      }
       if (wasOrphaned && nextDueAt) {
         const left = nextDueAt - Date.now()
         if (left <= 0) {

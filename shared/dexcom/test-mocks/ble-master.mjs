@@ -150,10 +150,42 @@ export class BLEMaster {
   }
   generateProfileObject(services) {
     this.services = services
-    return { pair: false }
+    return { pair: false, profile: 'DX02AB', id: 1 }
+  }
+  /** Orphaned native profiles a test planted; freeProfileInstances finds them. */
+  freeProfileInstances(names, ids) {
+    this.calls.push('freeProfiles ' + (names || []).join(',') + ' ' + (ids || []).join(','))
+    const found = (this.orphans || []).splice(0)
+    if (found.length) this.buildFalse = 0
+    return { api: true, found: found }
+  }
+  /** The connect id Zepp still holds for an address (heldId), or -1. */
+  connIdFor(mac) {
+    this.calls.push('connIdFor')
+    return typeof this.heldId === 'number' ? this.heldId : -1
+  }
+  disconnectId(id) {
+    this.calls.push('disconnectId ' + id)
+    if (id === this.heldId) this.heldId = -1
+    return true
+  }
+  /** Zepp-side cleanup (BLEMaster.resetNative): frees a held slot. */
+  resetNative(opts) {
+    this.calls.push('resetNative ' + !!(opts && opts.freeAll))
+    if (this.heldSlot) {
+      this.heldSlot = false
+      this.buildFalse = 0
+    }
   }
   startListener(profile, cb) {
     this.calls.push('profile pair ' + !!(profile && profile.pair))
+    // An orphaned profile holds the slot: the build fails and no prepare comes.
+    if (this.buildFalse > 0) {
+      this.buildFalse--
+      this.calls.push('build false')
+      cb({ success: false, code: 'BUILD_FALSE' })
+      return
+    }
     // A test can make the profile never finish (e.g. drop the link instead).
     if (this.profileHook) {
       this.profileHook()

@@ -179,6 +179,9 @@ export function parseScanJson(text) {
     writeChar: String(data.bleWriteCharacteristic || 'F001'),
     notifyChar: String(data.bleNotifyCharacteristic || 'F002'),
     calibration: parseCalibration(data),
+    // Minutes from activation until the sensor stops (grace included), read
+    // from the sensor by AmazCGM for Android. 0 = unknown (Libre 2+ assumed).
+    maxLifeMinutes: parsePositiveInt(data.maxLifeMinutes, 0),
     sensorType: SENSOR_TYPE.LIBRE2_EU
   }
 }
