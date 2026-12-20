@@ -14,6 +14,9 @@ function empty() {
 }
 mock.state = empty()
 
+export function getBlePids() {
+  return mock.pids || []
+}
 export function getSensor() {
   return mock.sensor
 }
@@ -72,4 +75,8 @@ export function releaseWatchBond() {
 }
 export function getRetiredMacs() {
   return mock.retiredMacs.slice()
+}
+export function unretireMac(mac) {
+  const m = String(mac || '').toLowerCase()
+  mock.retiredMacs = mock.retiredMacs.filter((x) => String(x).toLowerCase() !== m)
 }

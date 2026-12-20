@@ -111,14 +111,26 @@ export const FACE_SUB = {
   text: ''
 }
 
-// Battery: icon + percentage, centred as one group.
+// Battery row: [icon + percentage]  [sensor time left], centred as one row.
 const BAT_BODY_W = sp(54)
 const BAT_BODY_H = sp(26)
 const BAT_NUB_W = sp(4)
-const BAT_PCT_W = sp(96)
+const BAT_PCT_W = sp(86)
 const BAT_GROUP_GAP = sp(10)
 const BAT_GROUP_W = BAT_BODY_W + BAT_NUB_W + sp(2) + BAT_GROUP_GAP + BAT_PCT_W
-const BAT_X = Math.round((W - BAT_GROUP_W) / 2)
+const LIFE_GAP = sp(14)
+// Widest text is "15d 12h" (about 4.5 em with the space).
+const LIFE_EM_W = 4.5
+
+function lifeFit() {
+  const room = W - 2 * Math.max(EDGE, rowInset(S.batY, S.batY + BAT_H) + EDGE)
+  let size = sp(34)
+  while (size > sp(24) && BAT_GROUP_W + LIFE_GAP + Math.round(size * LIFE_EM_W) > room) size -= sp(1)
+  return { size, w: Math.round(size * LIFE_EM_W) }
+}
+const LIFE = lifeFit()
+const ROW_W = BAT_GROUP_W + LIFE_GAP + LIFE.w
+const BAT_X = Math.max(EDGE, Math.round((W - ROW_W) / 2))
 const BAT_CY = S.batY + Math.round(BAT_H / 2)
 const BAT_BODY_Y = BAT_CY - Math.round(BAT_BODY_H / 2)
 const BAT_INSET = sp(3)
@@ -171,6 +183,67 @@ export const FACE_BAT_PCT = {
   align_h: align.LEFT,
   align_v: align.CENTER_V,
   text: '--%'
+}
+
+// Sensor time left ("9d 4h"), right of the battery percentage.
+export const FACE_LIFE_TEXT = {
+  x: BAT_X + BAT_GROUP_W + LIFE_GAP,
+  y: S.batY,
+  w: LIFE.w,
+  h: BAT_H,
+  color: COLORS.muted,
+  text_size: LIFE.size,
+  align_h: align.LEFT,
+  align_v: align.CENTER_V,
+  text: '--'
+}
+
+// Sensor life gauge. Round screens: a ring around the bezel from 12 o'clock,
+// clockwise (widget.ARC: 0 degrees is 3 o'clock). Square: a bar under the
+// battery row, as wide as the row.
+export const FACE_LIFE_ROUND = ROUND
+const LIFE_LINE = sp(8)
+const LIFE_INSET = sp(4) + Math.round(LIFE_LINE / 2)
+export const FACE_LIFE_TRACK_COLOR = 0x26343a
+export const FACE_LIFE_START = -90
+
+export const FACE_LIFE_ARC_TRACK = {
+  x: LIFE_INSET,
+  y: LIFE_INSET,
+  w: W - LIFE_INSET * 2,
+  h: W - LIFE_INSET * 2,
+  radius: Math.round((W - LIFE_INSET * 2) / 2),
+  start_angle: FACE_LIFE_START,
+  end_angle: FACE_LIFE_START + 360,
+  line_width: LIFE_LINE,
+  color: FACE_LIFE_TRACK_COLOR
+}
+
+export const FACE_LIFE_ARC = {
+  ...FACE_LIFE_ARC_TRACK,
+  end_angle: FACE_LIFE_START,
+  color: COLORS.ok
+}
+
+const BAR_H = sp(8)
+const BAR_BELOW = S.batY + BAT_H + sp(6)
+const BAR_Y = BAR_BELOW + BAR_H <= H - sp(4) ? BAR_BELOW : sp(4)
+
+export const FACE_LIFE_BAR_TRACK = {
+  x: BAT_X,
+  y: BAR_Y,
+  w: ROW_W,
+  h: BAR_H,
+  radius: Math.round(BAR_H / 2),
+  color: FACE_LIFE_TRACK_COLOR
+}
+
+export const FACE_LIFE_BAR_MAX = ROW_W
+
+export const FACE_LIFE_BAR = {
+  ...FACE_LIFE_BAR_TRACK,
+  w: 0,
+  color: COLORS.ok
 }
 
 // Tap target: the glucose row and the line under it.

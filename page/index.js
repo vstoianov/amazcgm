@@ -108,7 +108,8 @@ import {
 import { push } from '@zos/router'
 import { createSensorClient, getHeldClient, holdClient, clearHeldClient } from '../shared/sensor-client'
 import { createDexcomClient } from '../shared/dexcom-client'
-import { dexcomMode, isDexcomSensor, sensorLabel, staleAfterMs, readingIntervalMs } from '../shared/sensor-config'
+import { dexcomMode, isDexcomSensor, sensorLabel, staleAfterMs, readingIntervalMs, sensorIdentity } from '../shared/sensor-config'
+import { sensorLife, libreStartFromReading } from '../shared/sensor-life.js'
 import {
   applyCompanionScanJson,
   applyScanJsonIfNew,
@@ -117,6 +118,9 @@ import {
   getUnlockCount,
   loadLastReading,
   saveLastReading,
+  loadSensorStart,
+  saveSensorStart,
+  getDexcomState,
   loadHistory,
   pushHistory,
   backfillHistory,
@@ -212,6 +216,14 @@ import {
   FACE_BAT_FILL_MAX,
   FACE_BAT_NUB,
   FACE_BAT_PCT,
+  FACE_LIFE_TEXT,
+  FACE_LIFE_ROUND,
+  FACE_LIFE_START,
+  FACE_LIFE_ARC_TRACK,
+  FACE_LIFE_ARC,
+  FACE_LIFE_BAR_TRACK,
+  FACE_LIFE_BAR,
+  FACE_LIFE_BAR_MAX,
   FACE_TAP,
   textWidth,
   fmtFaceDate
@@ -661,6 +673,7 @@ Page(
         this.battery = null
       }
       this.paintBattery()
+      this.paintLife()
       this.chartBackMs = 0
 
       const last = loadLastReading()
@@ -786,6 +799,15 @@ Page(
       this.faceBatFillW = mk(widget.FILL_RECT, FACE_BAT_FILL)
       this.faceBatNubW = mk(widget.FILL_RECT, FACE_BAT_NUB)
       this.faceBatPctW = mk(widget.TEXT, FACE_BAT_PCT)
+      this.faceLifeW = mk(widget.TEXT, FACE_LIFE_TEXT)
+      if (FACE_LIFE_ROUND) {
+        this.faceLifeTrackW = mk(widget.ARC, FACE_LIFE_ARC_TRACK)
+        this.faceLifeGaugeW = mk(widget.ARC, FACE_LIFE_ARC)
+      } else {
+        this.faceLifeTrackW = mk(widget.FILL_RECT, FACE_LIFE_BAR_TRACK)
+        this.faceLifeGaugeW = mk(widget.FILL_RECT, FACE_LIFE_BAR)
+      }
+      this.lastLifeKey = ''
       // Created last so it sits on top of the glucose and the arrow.
       const tap = () => {
         if (this.settingsOpen || this.view !== 'face') return
@@ -807,6 +829,9 @@ Page(
         this.faceBatFillW,
         this.faceBatNubW,
         this.faceBatPctW,
+        this.faceLifeW,
+        this.faceLifeTrackW,
+        this.faceLifeGaugeW,
         this.faceTapW
       ].filter((w) => !!w)
       this.lastFaceClock = ''
@@ -823,6 +848,7 @@ Page(
       // The arrow has its own visibility (hidden without a trend).
       this.lastFaceArrow = null
       this.lastFaceKey = null
+      this.lastLifeKey = ''
       if (!on && this.faceTrendW) {
         try {
           this.faceTrendW.setProperty(prop.VISIBLE, false)
@@ -982,6 +1008,7 @@ Page(
       this.lastFaceClock = ''
       this.lastBatteryKey = ''
       this.paintBattery()
+      this.paintLife()
       this.paintFace()
     },
 
@@ -2811,6 +2838,7 @@ Page(
       if (this.view === 'face') {
         if (!this.uiPaused) this.paintFaceClock()
         this.paintBattery()
+        if (!this.uiPaused) this.paintLife()
         return
       }
       const text = fmtClock(Date.now())
@@ -2819,6 +2847,69 @@ Page(
         setText(this.clockW, text)
       }
       this.paintBattery()
+    },
+
+    /** Sensor time left: text beside the battery and the bezel arc / bar. */
+    paintLife() {
+      if (this.view === 'detail' || !this.faceLifeW) return
+      let life = { known: false, text: '--', level: 'ok', pct: 0 }
+      try {
+        const sensor = getSensor()
+        life = sensorLife(
+          Date.now(),
+          sensor,
+          sensorIdentity(sensor),
+          loadSensorStart(),
+          isDexcomSensor(sensor) ? getDexcomState() : null
+        )
+      } catch (e) {}
+      const color = !life.known
+        ? COLORS.muted
+        : life.level === 'bad'
+          ? COLORS.bad
+          : life.level === 'warn'
+            ? COLORS.warn
+            : COLORS.ok
+      const pct = life.known ? life.pct : 0
+      const key = life.text + '|' + color + '|' + Math.round(pct * 2)
+      if (key === this.lastLifeKey) return
+      this.lastLifeKey = key
+      setText(this.faceLifeW, life.text, color)
+      try {
+        if (!this.faceLifeGaugeW) return
+        if (FACE_LIFE_ROUND) {
+          const sweep = Math.round((pct / 100) * 360)
+          this.faceLifeGaugeW.setProperty(prop.MORE, {
+            ...FACE_LIFE_ARC,
+            end_angle: FACE_LIFE_START + Math.max(0, sweep),
+            color: color
+          })
+        } else {
+          this.faceLifeGaugeW.setProperty(prop.MORE, {
+            ...FACE_LIFE_BAR,
+            w: Math.round((pct / 100) * FACE_LIFE_BAR_MAX),
+            color: color
+          })
+        }
+        this.faceLifeGaugeW.setProperty(prop.VISIBLE, pct > 0)
+        if (this.faceLifeTrackW) this.faceLifeTrackW.setProperty(prop.VISIBLE, life.known)
+      } catch (e) {}
+    },
+
+    /** Libre: keep the activation time (reading time minus wear minutes) per sensor. */
+    noteSensorStart(at, wearMinutes) {
+      try {
+        const sensor = getSensor()
+        if (isDexcomSensor(sensor)) return
+        const start = libreStartFromReading(at, wearMinutes)
+        if (!start) return
+        const id = sensorIdentity(sensor)
+        const saved = loadSensorStart()
+        // Wear minutes are whole minutes: re-save only on a real change.
+        if (saved && saved.id === id && Math.abs(Number(saved.startMs) - start) < 3 * 60 * 1000) return
+        saveSensorStart(id, start)
+        this.lastLifeKey = ''
+      } catch (e) {}
     },
 
     paintBattery() {
@@ -4085,6 +4176,10 @@ Page(
           hasError: sample.hasError,
           at
         })
+        if (!sample.hasError) this.noteSensorStart(at, sample.wearMinutes)
+        // A Dexcom reading updates activationMs; repaint on the next call.
+        this.lastLifeKey = ''
+        if (this.view !== 'detail' && !this.uiPaused) this.paintLife()
         if (!sample.hasError && mmol) {
           this.bleStuckNotedAt = 0
           const zone = zoneForMmol(mmol)
