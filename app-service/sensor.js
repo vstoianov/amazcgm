@@ -10,7 +10,8 @@ import {
   getSensor,
   loadSvcSignalAt,
   saveSvcSignalAt,
-  loadDexRelaunchAt
+  loadDexRelaunchAt,
+  dexcomPauseOf
 } from '../shared/session'
 import { isDexcomSensor, readingIntervalMs, staleAfterMs } from '../shared/sensor-config'
 import {
@@ -19,7 +20,9 @@ import {
   nextBroadcastIn,
   relaunchPending,
   serviceRelaunchDelayS,
-  signalDue
+  signalDue,
+  dexSignalDue,
+  DEX_SIGNAL_COOLDOWN_MS
 } from '../shared/relaunch-timing'
 import { trace } from '../shared/trace'
 import { fmtGlucose, unitLabel } from '../shared/units'
@@ -80,6 +83,7 @@ function postSignal(content) {
 }
 
 const RELAUNCH_EVERY_MS = 10 * 60 * 1000
+const POPUP_NOTICE_TEXT = 'Close the pairing popup on the watch - readings are paused'
 
 function serviceTiming() {
   let sensor = null
@@ -104,9 +108,9 @@ function serviceTiming() {
  * Now at most every 10 minutes, never in a relaunch tick and never in the
  * 90 s before an advert or a planned relaunch.
  */
-function dexSignalAllowed(now, live, relaunchedNow) {
+function dexSignalAllowed(now, live, relaunchedNow, lastAt) {
   if (relaunchedNow) return false
-  if (!signalDue(now, loadSvcSignalAt())) return false
+  if (!dexSignalDue(now, lastAt, live && live.advertPhase)) return false
   return !dexQuietNow(now, live)
 }
 
@@ -363,10 +367,27 @@ AppService({
       // advert, once per advert, unless the page's own alarm covers it.
       // Libre, or no phase yet: as before (2 s, at most every 10 minutes).
       const dexTimed = limits.dex && nextBroadcastIn(now, live.advertPhase, DEX_PERIOD_MS) >= 0
+      // A paused Dexcom client waits for Connect or Sync: reopening the page
+      // only stops it again (20 Dec: every 5-20 minutes, all afternoon).
+      let paused = ''
+      if (limits.dex) {
+        try {
+          paused = dexcomPauseOf(getSensor())
+        } catch (e) {}
+      }
+      if (paused && uiDeadConfirmed && this.state.pauseNoted !== paused) {
+        this.state.pauseNoted = paused
+        try {
+          trace('svc relaunch skipped: paused ' + paused)
+        } catch (e) {}
+      } else if (!paused) {
+        this.state.pauseNoted = ''
+      }
       let relaunchedNow = false
       if (!uiDead || age <= limits.relaunch) {
         this.state.lastRelaunchAt = 0
       } else if (
+        !paused &&
         !silent &&
         !grace &&
         uiDeadConfirmed &&
@@ -397,10 +418,29 @@ AppService({
           } catch (e) {}
         }
       }
-      if (dexSignalWanted && dexSignalAllowed(now, live, relaunchedNow)) {
+      // 21 Dec: a "pair?" popup after the sensor hung up froze the page for
+      // 17 min; relaunch alarms wait behind it and no app can close it. Ask
+      // the user as soon as the page is confirmed frozen, not at 20 min. The
+      // page is frozen already, so the advert quiet time does not apply.
+      let popupNoted = false
+      if (
+        limits.dex &&
+        live.popupAt &&
+        uiDeadConfirmed &&
+        !paused &&
+        !silent &&
+        !grace &&
+        signalDue(now, this.lastSignalAt(), DEX_SIGNAL_COOLDOWN_MS)
+      ) {
+        popupNoted = true
+        this.noteSignalAt(now)
         try {
-          saveSvcSignalAt(now)
+          trace('svc popup notice posted (popup ' + Math.round((now - live.popupAt) / 1000) + 's)')
         } catch (e) {}
+        post('AmazCGM', POPUP_NOTICE_TEXT, 5)
+      }
+      if (dexSignalWanted && !popupNoted && dexSignalAllowed(now, live, relaunchedNow, this.lastSignalAt())) {
+        this.noteSignalAt(now)
         try {
           trace('svc signal posted (age ' + Math.round(age / 60000) + ' min)')
         } catch (e) {}
@@ -413,6 +453,25 @@ AppService({
         trace('svc tick err ' + (e && e.message ? e.message : e))
       } catch (e2) {}
     }
+  },
+
+  /**
+   * Last "No glucose" time: the file, or this service's own memory when a
+   * read of the file came back blank (22 Dec: posted every minute).
+   */
+  lastSignalAt() {
+    let fromFile = 0
+    try {
+      fromFile = loadSvcSignalAt()
+    } catch (e) {}
+    return Math.max(fromFile || 0, this.state.signalAt || 0)
+  },
+
+  noteSignalAt(now) {
+    this.state.signalAt = now
+    try {
+      saveSvcSignalAt(now)
+    } catch (e) {}
   },
 
   onDestroy() {

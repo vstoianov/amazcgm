@@ -6,7 +6,8 @@ import {
   asScanText,
   isDexcomSensor,
   sensorLabel,
-  sensorIdentity
+  sensorIdentity,
+  dexcomPauseIn
 } from './sensor-config'
 import { addKnot, applyCalAt, normalizeKnots } from './cal-fit'
 import {
@@ -53,6 +54,7 @@ const DEXCOM_FILE = 'dexcomState.json'
 const DEXCOM_BOND_FILE = 'dexcomBond.json'
 const LIVE_FILE = 'libreLive.json'
 const SVC_FILE = 'libreSvc.json'
+const SVC_SIGNAL_FILE = 'svcSignal.txt'
 const DEX_RELAUNCH_FILE = 'dexRelaunch.json'
 const HISTORY_FILE = 'libreHistory.json'
 const CAL_FILE = 'libreCal.json'
@@ -574,6 +576,7 @@ function emptyLive() {
     pageClosedAt: 0,
     unlockRejectedAt: 0,
     bleStuckAt: 0,
+    popupAt: 0,
     advertPhase: -1,
     stopped: false
   }
@@ -591,6 +594,7 @@ function parseLive(raw) {
     const pageClosed = Number(o && o.pageClosedAt)
     const rejected = Number(o && o.unlockRejectedAt)
     const stuck = Number(o && o.bleStuckAt)
+    const popup = Number(o && o.popupAt)
     const phase = Number(o && o.advertPhase)
     return {
       parsed: !!(o && typeof o === 'object'),
@@ -605,6 +609,8 @@ function parseLive(raw) {
       pageClosedAt: Number.isFinite(pageClosed) && pageClosed > 0 ? pageClosed : 0,
       unlockRejectedAt: Number.isFinite(rejected) && rejected > 0 ? rejected : 0,
       bleStuckAt: Number.isFinite(stuck) && stuck > 0 ? stuck : 0,
+      // A Dexcom "pair?" popup after a link drop froze the page (21 Dec).
+      popupAt: Number.isFinite(popup) && popup > 0 ? popup : 0,
       // Up to a Dexcom period (5 min). The old 60 s Libre limit dropped every
       // ONE+ phase from 60 s on, so the watch scanned ~290 s of every 300 s.
       // Libre stores and accepts only phases below 60 s (sensor-client.js).
@@ -681,6 +687,16 @@ export function markAppOpen() {
   const s = ensureLiveState()
   s.appClosedAt = 0
   s.pageClosedAt = 0
+  s.popupAt = 0
+  writeLiveFile()
+}
+
+/** The page paused for a "pair?" popup that froze it; the service tells the user. */
+export function markPopupPause(on) {
+  const s = ensureLiveState()
+  const next = on ? Date.now() : 0
+  if (!on && !s.popupAt) return
+  s.popupAt = next
   writeLiveFile()
 }
 
@@ -696,6 +712,7 @@ export function saveLastReading(reading) {
   s.hasError = !!(reading && reading.hasError)
   s.unlockRejectedAt = 0
   s.bleStuckAt = 0
+  s.popupAt = 0
   writeLiveFile()
   clearBleStuckRuns()
 }
@@ -1174,6 +1191,12 @@ function emptyDexcomState() {
     // watch waits for a factory reset. staleTry: Connect allowed one try.
     bondStale: '',
     staleTry: '',
+    // MAC whose stored-key reconnect has switched 3534 on after mstPair: the
+    // OS encrypts silently there, so later reconnects do not buzz.
+    bondOk: '',
+    // Stored-key setups in a row Zepp OS refused (build false), and for which MAC.
+    keyRefusedN: 0,
+    keyRefusedMac: '',
     // Finished prepareKeys() stages (hex), kept across page restarts.
     pendingKeys: null,
     // Prepared ECDSA nonce { r, kInv } (hex) for the certificate step; used once.
@@ -1184,6 +1207,21 @@ function emptyDexcomState() {
     pairGen: 0,
     // Accepted logins in a row without glucose.
     noData: 0
+  }
+}
+
+/**
+ * Why the Dexcom client is paused for this sensor until Connect or Sync, or
+ * ''. Shared by the client and the background service, which must not
+ * reopen the page for a paused sensor (20 Dec: every 5-20 minutes, each
+ * time only to stop again). The rebond pause needs the bond record and
+ * stays in the client.
+ */
+export function dexcomPauseOf(sensor) {
+  try {
+    return dexcomPauseIn(getDexcomState(), sensor)
+  } catch (e) {
+    return ''
   }
 }
 
@@ -1204,7 +1242,7 @@ export function clearDexcomPauses() {
       // The pairing that follows is the user's choice: allowed once even
       // over the watch's old bond (staleTry).
       const mac = String(st.mac || '').trim().toLowerCase()
-      saveDexcomState({ ...st, rejectedCode: '', keyRejected: '', slotRefused: '', bondLost: '', keyHex: '', owned: false, noData: 0, staleTry: mac })
+      saveDexcomState({ ...st, rejectedCode: '', keyRejected: '', slotRefused: '', bondLost: '', keyHex: '', owned: false, noData: 0, staleTry: mac, bondOk: '', keyRefusedN: 0, keyRefusedMac: '' })
       clearWatchBond()
       try {
         trace('dex key dropped: bond lost')
@@ -1303,6 +1341,19 @@ export function saveWatchBond(bond) {
   writeBondFile({ ...file, bond: { ...bond, overOld: overOld }, bondedMacs: bondedMacs.slice(-RETIRED_MAX) })
 }
 
+/**
+ * An address the watch turned out to be bonded with although this file did
+ * not know it (an uninstall wiped the file; Zepp OS kept the bond).
+ */
+export function markBondedMac(mac) {
+  const m = String(mac || '').trim().toLowerCase()
+  if (!m) return
+  const file = readBondFile()
+  if (file.bondedMacs.indexOf(m) >= 0) return
+  const bondedMacs = file.bondedMacs.concat([m])
+  writeBondFile({ ...file, bondedMacs: bondedMacs.slice(-RETIRED_MAX) })
+}
+
 export function clearWatchBond() {
   const file = readBondFile()
   writeBondFile({ ...file, bond: null })
@@ -1367,10 +1418,9 @@ function positiveMs(v) {
   return Number.isFinite(n) && n > 0 ? n : 0
 }
 
-/** Written by the service only (the page reads it). Keeps the last "No glucose" time. */
+/** Written by the service only (the page reads it). */
 export function saveSvcAliveAt() {
-  const signalAt = positiveMs(readSvcFile().signalAt)
-  writeTextFile(SVC_FILE, JSON.stringify(signalAt ? { aliveAt: Date.now(), signalAt: signalAt } : { aliveAt: Date.now() }))
+  writeTextFile(SVC_FILE, JSON.stringify({ aliveAt: Date.now() }))
 }
 
 export function loadSvcAliveAt() {
@@ -1378,17 +1428,18 @@ export function loadSvcAliveAt() {
 }
 
 /**
- * When the service last posted "No glucose" (Dexcom). In the file, not in the
+ * When the service last posted "No glucose" (Dexcom). In a file, not in the
  * service's state: Zepp OS restarts the service often, and each restart would
- * post again at once.
+ * post again at once. Its own file since 22 Dec: kept in the alive file, it
+ * was lost whenever one read of that file came back blank (the service
+ * rewrites it every minute), and "No glucose" came every minute.
  */
 export function saveSvcSignalAt(at) {
-  const o = readSvcFile()
-  writeTextFile(SVC_FILE, JSON.stringify({ aliveAt: positiveMs(o.aliveAt) || Date.now(), signalAt: positiveMs(at) }))
+  writeTextFile(SVC_SIGNAL_FILE, String(positiveMs(at)))
 }
 
 export function loadSvcSignalAt() {
-  return positiveMs(readSvcFile().signalAt)
+  return positiveMs(readTextFile(SVC_SIGNAL_FILE))
 }
 
 /**

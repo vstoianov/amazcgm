@@ -27,6 +27,16 @@ session.markAppOpen()
 check('the phase survives other live-file writes', session.loadAdvertPhase() === 63000)
 check('the service sees the same phase', session.loadLiveState().advertPhase === 63000)
 
+// 21 Dec: a "pair?" popup after a link drop froze the page; the service
+// reads popupAt from the live file. A resume, a reading or an open clears it.
+session.markPopupPause(true)
+check('popup pause seen by the service', session.loadLiveState().popupAt > 0 && session.loadAdvertPhase() === 63000)
+session.markPopupPause(false)
+check('popup pause cleared on resume', session.loadLiveState().popupAt === 0)
+session.markPopupPause(true)
+session.markAppOpen()
+check('popup pause cleared on open', session.loadLiveState().popupAt === 0)
+
 session.saveAdvertPhase(299999)
 check('the last millisecond of a 5-minute period is kept', session.loadAdvertPhase() === 299999)
 
@@ -74,5 +84,28 @@ check('relaunch time cleared', session.loadDexRelaunchAt() === 0)
   session.unretireMac('1C:C0:89:C5:03:3B')
   check('unretire removes it', session.getRetiredMacs().length === 0)
 }
+
+// The pause the background service reads: it must not reopen the page
+// for a paused sensor (20 Dec, Active 3 Premium).
+{
+  const dex = { sensorType: 769, code: '1234', serial: '', mode: 'coexist' }
+  session.clearDexcomState()
+  check('no pause', session.dexcomPauseOf(dex) === '')
+  session.saveDexcomState({ ...session.getDexcomState(), bondStale: 'dc:29:de:d6:07:14' })
+  check('old bond pause', session.dexcomPauseOf(dex) === 'bondstale')
+  session.saveDexcomState({ ...session.getDexcomState(), bondStale: '', slotRefused: '1234:3' })
+  check('slot pause for this code and slot', session.dexcomPauseOf(dex) === 'slot')
+  check('slot pause of another code is not ours', session.dexcomPauseOf({ ...dex, code: '5678' }) === '')
+  session.saveDexcomState({ ...session.getDexcomState(), slotRefused: '', rejectedCode: '1234' })
+  check('code pause', session.dexcomPauseOf(dex) === 'code')
+  check('a Libre sensor is never Dexcom-paused', session.dexcomPauseOf({ sensorType: 0 }) === '')
+  session.clearDexcomState()
+}
+
+// 22 Dec: the "No glucose" time was lost from the alive file, which the
+// service rewrites every minute. It has its own file now.
+session.saveSvcSignalAt(123456)
+session.saveSvcAliveAt()
+check('signal time survives the alive write', session.loadSvcSignalAt() === 123456 && session.loadSvcAliveAt() > 0)
 
 console.log(n + ' session checks passed')

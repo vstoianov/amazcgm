@@ -44,9 +44,65 @@ export function dexcomMode(data) {
   return text === DEXCOM_MODE.PRIMARY ? DEXCOM_MODE.PRIMARY : DEXCOM_MODE.COEXIST
 }
 
+/**
+ * Dexcom scan JSON from the Zepp settings form (code, serial, mode typed by
+ * the user, no AmazCGM for Android needed). Returns { json } or { error }.
+ * `source` and `savedAt` let Sync prefer a form entry newer than the sensor
+ * on the watch.
+ */
+export function dexcomFormJson(form, now) {
+  const f = form || {}
+  const code = String(f.code == null ? '' : f.code).trim()
+  if (!/^[0-9]{4}$/.test(code)) return { error: 'code must be 4 digits' }
+  return {
+    json: JSON.stringify({
+      sensorType: SENSOR_TYPE.DEXCOM_ONE_PLUS,
+      code: code,
+      serial: String(f.serial == null ? '' : f.serial).trim().toUpperCase(),
+      mode: dexcomMode(f),
+      source: 'zepp',
+      savedAt: Number(now) || Date.now()
+    })
+  }
+}
+
+/** Code, serial and mode of a stored Dexcom scan (to prefill the form), or null. */
+export function dexcomFormOf(text) {
+  try {
+    const data = JSON.parse(asScanText(text))
+    if (!isDexcomType(sensorTypeOf(data))) return null
+    return {
+      code: String(data.code == null ? '' : data.code).trim(),
+      serial: String(data.serial || '').trim(),
+      mode: dexcomMode(data),
+      source: String(data.source || ''),
+      savedAt: Number(data.savedAt) || 0
+    }
+  } catch (e) {
+    return null
+  }
+}
+
 /** Last byte of the 02 auth request. */
 export function dexcomSlot(sensor) {
   return dexcomMode(sensor) === DEXCOM_MODE.PRIMARY ? 0x02 : 0x03
+}
+
+/**
+ * Why a Dexcom client is paused for this sensor until Connect or Sync, from
+ * the stored Dexcom state, or ''. The rebond pause (it needs the bond
+ * record) stays in the client.
+ */
+export function dexcomPauseIn(state, sensor) {
+  if (!state || !isDexcomSensor(sensor)) return ''
+  const code = String((sensor && sensor.code) || '')
+  const mark = code + ':' + dexcomSlot(sensor)
+  if (state.slotRefused && state.slotRefused === mark) return 'slot'
+  if (state.bondStale) return 'bondstale'
+  if (state.bondLost && state.bondLost === mark) return 'bondlost'
+  if (state.rejectedCode && state.rejectedCode === code) return 'code'
+  if (state.keyRejected && state.keyRejected === code) return 'key'
+  return ''
 }
 
 /** How often a fresh reading is expected. Libre streams every minute; ONE+/G7 every 5. */
@@ -217,6 +273,26 @@ export function scanFingerprintFromText(text) {
   } catch (e) {
     return ''
   }
+}
+
+/**
+ * The watch reported the sensor it uses (fingerprint watchFp, applied at
+ * watchAppliedAt). Keep the phone scan ('phoneNewer') only when the user
+ * typed or pasted it after the watch got its sensor:
+ * - a Zepp form carries savedAt: newer than the watch's apply wins;
+ * - an untimed paste wins only if it changed since the last mirror.
+ * Otherwise the watch's sensor replaces it ('mirror').
+ */
+export function mirrorDecision(phoneText, watchFp, lastMirrorFp, watchAppliedAt) {
+  const phoneFp = scanFingerprintFromText(phoneText)
+  if (!phoneFp || !watchFp) return 'mirror'
+  if (phoneFp === watchFp || phoneFp === String(lastMirrorFp || '')) return 'mirror'
+  let savedAt = 0
+  try {
+    savedAt = Number(JSON.parse(asScanText(phoneText)).savedAt) || 0
+  } catch (e) {}
+  if (savedAt) return savedAt > (Number(watchAppliedAt) || 0) ? 'phoneNewer' : 'mirror'
+  return lastMirrorFp ? 'phoneNewer' : 'mirror'
 }
 
 /** Libre identity fields, or a Dexcom pairing-code payload the watch understands. */

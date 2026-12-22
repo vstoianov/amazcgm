@@ -67,6 +67,10 @@ export function saveWatchBond(bond) {
 export function getBondedMacs() {
   return mock.bondedMacs.slice()
 }
+export function markBondedMac(mac) {
+  const m = String(mac || '').toLowerCase()
+  if (m && !mock.bondedMacs.includes(m)) mock.bondedMacs = mock.bondedMacs.concat([m])
+}
 export function clearWatchBond() {
   mock.bond = null
 }

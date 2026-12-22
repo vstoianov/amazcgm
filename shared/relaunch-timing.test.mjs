@@ -6,6 +6,7 @@ import {
   serviceRelaunchDelayS,
   relaunchPending,
   signalDue,
+  dexSignalDue,
   tickStartDue
 } from './relaunch-timing.js'
 
@@ -89,6 +90,18 @@ check('a clock moved back does not silence it', signalDue(at(0, 0), at(30, 0)))
     if (!(lead >= 1000 && lead <= 61000)) throw new Error('ticks at +' + off + 's: lead ' + lead)
   }
   check('the first starting tick is 1–61 s before the advert', true)
+}
+
+// 22 Dec: "No glucose" came every minute. Dexcom: once per missed reading
+// (every 5 min), in the 2 minutes after the advert (phase 176 s: hh:m2:56).
+{
+  const P = 176000
+  check('dex signal: first, 64 s after the advert', dexSignalDue(at(4, 0), 0, P))
+  check('dex signal: not 4 s after the advert (its try still runs)', !dexSignalDue(at(3, 0), 0, P))
+  check('dex signal: not between adverts', !dexSignalDue(at(6, 0), 0, P))
+  check('dex signal: not twice for one reading', !dexSignalDue(at(4, 0) + 60000, at(4, 0), P))
+  check('dex signal: again for the next missed reading', dexSignalDue(at(9, 0), at(4, 0), P))
+  check('dex signal: unknown phase keeps 10 minutes', !dexSignalDue(at(9, 0), at(4, 0), -1) && dexSignalDue(at(14, 0), at(4, 0), -1))
 }
 
 console.log(n + ' relaunch timing checks passed')

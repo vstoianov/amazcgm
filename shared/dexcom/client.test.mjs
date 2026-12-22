@@ -542,8 +542,8 @@ mock.phase = -1
   await advertiseAndSettle(t)
   t.client.kick()
   await advertiseAndSettle(t)
-  check('stale watch bond: factory reset named', t.events.status.some((x) => x === 'Watch keeps an old Bluetooth bond\nFactory reset the watch to pair'))
-  check('stale pause logged', traceLines.slice(from).includes('dex paused: Watch keeps an old Bluetooth bond'))
+  check('stale watch bond: status named', t.events.status.some((x) => x === 'Sensor dropped the watch Bluetooth bond\nNext sensor pairs normally'))
+  check('stale pause logged', traceLines.slice(from).includes('dex paused: Sensor dropped the watch Bluetooth bond'))
   t.client.stop()
 }
 
@@ -555,10 +555,11 @@ mock.phase = -1
   mock.state = { code: '1234', serial: '', slot: 3, keyHex: hexs(key), owned: true, pairGen: 2 }
   t = await setup('1234', { code: '1234', key, bonded: false, bondByte: 2, egv: makeEgv({ txTime: 3000, seq: 10, age: 5, glucose: 99 }) })
   t.ble.cccdStatus['3534 0200'] = 'none'
+  let pausedAs = null
   t.ble.onPair = () =>
     setTimeout(() => {
       t.ble.dropLink()
-      t.client.uiPaused(true)
+      pausedAs = t.client.uiPaused(true)
       setTimeout(() => t.client.uiPaused(false), 2)
     }, 5)
   const from = traceLines.length
@@ -566,6 +567,7 @@ mock.phase = -1
   await advertiseAndSettle(t)
   const tail = traceLines.slice(from)
   check('late popup logged', tail.some((l) => /^dex popup after link down \+\d+ms$/.test(l)))
+  check('late popup reported to the page', pausedAs === 'late')
   check('late popup not waited on', !tail.includes('dex popup shown'))
   check('counted as a bond miss', mock.state.noData === 1)
   t.ble.onPair = null
@@ -636,6 +638,34 @@ mock.phase = -1
   await advertiseAndSettle(t)
   check('reconnect bond 2: one mstPair and an alert', t.ble.count('pair') === 1 && attention === 1)
   check('3534 retried until it is confirmed, glucose read', t.ble.count('cccd 3534 0200') === 3 && t.events.glucose.length === 1)
+  check('bond proven after 3534 came on', mock.state.bondOk === 'aa:bb:cc:dd:ee:ff')
+  // 21 Dec: the watch buzzed at every reading. A proven bond reconnects
+  // silently: mstPair still, no alert, no "Accept" text.
+  t.sensor.set({ egv: makeEgv({ txTime: 3300, seq: 11, age: 5, glucose: 105 }) })
+  const from = traceLines.length
+  const statusFrom = t.events.status.length
+  t.client.kick()
+  await advertiseAndSettle(t)
+  const tail = traceLines.slice(from)
+  check('proven bond: mstPair without an alert', t.ble.count('pair') === 2 && attention === 1 && t.events.glucose.length === 2)
+  check('proven bond logged', tail.includes('dex mstPair true (reconnect, proven)'))
+  check('proven bond: no Accept text', !t.events.status.slice(statusFrom).some((x) => /Accept the pairing/.test(x)))
+  t.client.stop()
+}
+
+// 18i. A proven bond on another address (new sensor) still alerts; the
+// proven mark moves to the new address.
+mock.phase = -1
+{
+  const key = new Uint8Array(16).fill(13)
+  mock.state = { code: '1234', serial: '', slot: 3, keyHex: hexs(key), owned: true, pairGen: 2, bondOk: '11:22:33:44:55:66' }
+  let attention = 0
+  t = await setup('1234', { code: '1234', key, bonded: false, bondByte: 2, egv: makeEgv({ txTime: 3000, seq: 10, age: 5, glucose: 103 }) }, null, {
+    onAttention: () => attention++
+  })
+  t.client.connect()
+  await advertiseAndSettle(t)
+  check('other address: alert as before', attention === 1 && t.events.glucose.length === 1 && mock.state.bondOk === 'aa:bb:cc:dd:ee:ff')
   t.client.stop()
 }
 
@@ -1128,7 +1158,7 @@ mock.phase = -1
   check('old watch bond: the pairing runs', tail.includes('dex tx 3535 0a00') && tail.includes('dex mstPair true before 07'))
   check('stale bond: probe shut, no 07', tail.includes('dex 3534 probe st 5') && !t.ble.calls.some((c) => c.startsWith('write 3535 07')))
   check('stale bond: paused after the try', mock.state.bondStale === 'aa:bb:cc:dd:ee:ff' && tail.includes('dex old watch bond for aa:bb:cc:dd:ee:ff: pairing could not bond'))
-  check('told: factory reset', t.events.status.some((x) => x === 'Watch keeps an old Bluetooth bond\nFactory reset the watch to pair') && t.client.retryDueAt() === 0)
+  check('told: sensor dropped the bond', t.events.status.some((x) => x === 'Sensor dropped the watch Bluetooth bond\nNext sensor pairs normally') && t.client.retryDueAt() === 0)
   check('no vibration or accept-now over the old bond', attention === 0 && !t.events.status.includes('Accept the pairing request now'))
 
   // 41b. Connect allows one more try; it ends the same way.
@@ -1422,28 +1452,90 @@ t = await setup('1234', { code: '1234', egv: makeEgv({ txTime: 3000, seq: 10, ag
   const lines = traceLines.slice(from)
   check('refused: counted per session', lines.includes('dex setup refused 1/3 (old bond)') && lines.includes('dex setup refused 2/3 (old bond)'))
   check('refused: stale bond after 3', mock.state.bondStale === 'aa:bb:cc:dd:ee:ff' && lines.includes('dex old watch bond for aa:bb:cc:dd:ee:ff: setup refused'))
-  check('refused: status shown, no retry', t.events.status.some((x) => x.indexOf('Watch keeps an old Bluetooth bond') === 0) && !t.ble.scanning)
+  check('refused: status shown, no retry', t.events.status.some((x) => x.indexOf('Sensor dropped the watch Bluetooth bond') === 0) && !t.ble.scanning)
   t.client.stop()
   mock.bondedMacs = []
 }
 
-// A refused setup without an old bond is not called a stale bond.
+// A refused pairing on an address the bond file does not know (an uninstall
+// wiped the file, Zepp OS kept the bond: Active 3 Premium, 21 Dec) is
+// counted as well; after 3 the address is marked bonded and retries stop.
 mock.phase = -1
 mock.state = { code: '', serial: '' }
 t = await setup('1234', { code: '1234', egv: makeEgv({ txTime: 3000, seq: 10, age: 5, glucose: 126 }) })
 {
+  mock.bondedMacs = []
   const from = traceLines.length
   t.client.connect()
-  t.first.buildFalse = 99
-  t.first.orphans = []
+  for (let i = 0; i < 3; i++) {
+    t.ble.current().buildFalse = 99
+    t.ble.current().orphans = []
+    if (i) t.client.kick()
+    await until(() => t.ble.scanning)
+    t.ble.advertise(ADVERT)
+    await until(() => t.ble.calls.filter((c) => c === 'build false').length >= 2 * (i + 1))
+    t.ble.dropLink()
+    await until(() => !t.client.isBusy())
+  }
+  const lines = traceLines.slice(from)
+  check('unknown bond: bond state traced', lines.includes('dex bond key=0 oldBond=0'))
+  check('unknown bond: counted per session', ['1/3', '2/3', '3/3'].every((k) => lines.includes('dex setup refused ' + k + ' (unknown bond)')))
+  check('unknown bond: stale after 3', mock.state.bondStale === 'aa:bb:cc:dd:ee:ff' && lines.includes('dex old watch bond for aa:bb:cc:dd:ee:ff: setup refused (unknown bond)'))
+  check('unknown bond: address marked bonded', mock.bondedMacs.includes('aa:bb:cc:dd:ee:ff'))
+  check('unknown bond: status shown, no retry', t.events.status.some((x) => x.indexOf('Sensor dropped the watch Bluetooth bond') === 0) && !t.ble.scanning)
+  t.client.stop()
+  mock.bondedMacs = []
+}
+
+// Bip Max, 21 Dec: after an uninstall the profile builds, then the sensor
+// hangs up at once (link down +0s, no prepare). Three such pairings pause.
+mock.phase = -1
+mock.state = { code: '', serial: '' }
+t = await setup('1234', { code: '1234', egv: makeEgv({ txTime: 3000, seq: 10, age: 5, glucose: 126 }) })
+{
+  mock.bondedMacs = []
+  t.ble.profileHook = () => setTimeout(() => t.ble.dropLink(), 0)
+  const from = traceLines.length
+  t.client.connect()
+  for (let i = 0; i < 3; i++) {
+    if (i) t.client.kick()
+    await until(() => t.ble.scanning)
+    t.ble.advertise(ADVERT)
+    await until(() => traceLines.slice(from).filter((l) => l.indexOf('dex setup refused ') === 0).length >= i + 1)
+    await until(() => !t.client.isBusy())
+  }
+  t.ble.profileHook = null
+  const lines = traceLines.slice(from)
+  check('instant drop: counted per session', ['1/3', '2/3', '3/3'].every((k) => lines.includes('dex setup refused ' + k + ' (instant drop)')))
+  check('instant drop: stale after 3', mock.state.bondStale === 'aa:bb:cc:dd:ee:ff' && lines.includes('dex old watch bond for aa:bb:cc:dd:ee:ff: setup refused (instant drop)'))
+  check('instant drop: address marked bonded', mock.bondedMacs.includes('aa:bb:cc:dd:ee:ff'))
+  check('instant drop: status shown, no retry', t.events.status.some((x) => x.indexOf('Sensor dropped the watch Bluetooth bond') === 0) && !t.ble.scanning)
+  t.client.stop()
+  mock.bondedMacs = []
+}
+
+// One instant drop, then a pairing that works: it reads and the count resets.
+mock.phase = -1
+mock.state = { code: '', serial: '' }
+t = await setup('1234', { code: '1234', egv: makeEgv({ txTime: 3000, seq: 10, age: 5, glucose: 127 }) })
+{
+  mock.bondedMacs = []
+  t.ble.profileHook = () => setTimeout(() => t.ble.dropLink(), 0)
+  const from = traceLines.length
+  t.client.connect()
   await until(() => t.ble.scanning)
   t.ble.advertise(ADVERT)
-  await until(() => t.ble.calls.filter((c) => c === 'build false').length >= 2)
-  t.ble.dropLink()
+  await until(() => traceLines.slice(from).includes('dex link lost'))
   await until(() => !t.client.isBusy())
+  t.ble.profileHook = null
+  t.client.kick()
+  await advertiseAndSettle(t)
   const lines = traceLines.slice(from)
-  check('no old bond: not counted', !lines.some((l) => l.indexOf('dex setup refused') === 0) && !mock.state.bondStale)
+  check('instant drop once: counted', lines.includes('dex setup refused 1/3 (instant drop)'))
+  check('instant drop once: next pairing reads', t.events.glucose.length === 1 && !mock.state.bondStale)
+  check('instant drop once: count reset', !mock.state.refusedN)
   t.client.stop()
+  mock.bondedMacs = []
 }
 
 // A stored-key session's rebuild keeps pair false (no bond prompt).
@@ -1463,7 +1555,8 @@ t = await setup('1234', { code: '1234', egv: makeEgv({ txTime: 3000, seq: 10, ag
   const lines = traceLines.slice(from)
   check('stored key: bond state traced', lines.some((l) => /^dex bond key=1 oldBond=[01]$/.test(l)))
   check('stored key: rebuild without pair', lines.includes('dex rebuild false') && !t.ble.calls.includes('profile pair true'))
-  check('stored key: not counted as stale', !lines.some((l) => l.indexOf('dex setup refused') === 0))
+  check('stored key: not counted as stale', !lines.some((l) => /^dex setup refused \d\/\d/.test(l)) && !mock.state.bondStale)
+  check('stored key: counted for the restart hint', lines.includes('dex setup refused with key 1'))
   t.client.stop()
 }
 
@@ -1624,6 +1717,230 @@ mock.phase = -1
   check('serial added: key kept', mock.state.keyHex === hexs(key) && !tail.some((l) => /key dropped/.test(l)))
   check('serial added: stored, reconnect reads', mock.state.serial === 'DX02AB' && !tail.includes('dex tx 3535 0a00') && t.events.glucose.length === 1)
   t.client.stop()
+}
+
+// Phone key backup: the side service keeps the key (PUT_DEXKEY/GET_DEXKEY).
+function phoneHooks(store, asked) {
+  return {
+    onAssist: async (method, params) => {
+      if (asked) asked.push(method)
+      if (method === 'PUT_DEXKEY') {
+        store.json = String((params && params.json) || '')
+        store.puts.push(store.json)
+        return { ok: true }
+      }
+      if (method === 'GET_DEXKEY') return { json: store.json || '' }
+      return handleAssist(method, params)
+    }
+  }
+}
+
+// A first pairing backs the key up on the phone once the bond is saved.
+mock.phase = -1
+mock.state = { code: '', serial: '' }
+{
+  const store = { json: '', puts: [] }
+  t = await setup('1234', { code: '1234', egv: makeEgv({ txTime: 3000, seq: 10, age: 5, glucose: 131 }) }, null, phoneHooks(store))
+  t.client.connect()
+  await advertiseAndSettle(t)
+  await until(() => store.puts.length > 0)
+  const rec = JSON.parse(store.json)
+  check('backup: key on the phone after pairing', rec.keyHex === mock.state.keyHex && rec.mac === 'aa:bb:cc:dd:ee:ff' && rec.code === '1234' && rec.slot === 3 && rec.pairGen === 2)
+  t.client.stop()
+}
+
+// The watch lost its key (update, data loss) but is still bonded with the
+// sensor: the phone's key is restored and the login keeps the bond. No
+// J-PAKE, which would make the sensor drop it.
+mock.phase = -1
+mock.state = { code: '1234', serial: '', slot: 3 }
+{
+  const key = new Uint8Array(16).fill(13)
+  const store = { json: JSON.stringify({ mac: 'aa:bb:cc:dd:ee:ff', code: '1234', serial: '', slot: 3, keyHex: hexs(key), pairGen: 2, at: 1 }), puts: [] }
+  t = await setup('1234', { code: '1234', key, bonded: true, egv: makeEgv({ txTime: 3000, seq: 10, age: 5, glucose: 132 }) }, null, phoneHooks(store))
+  mock.bondedMacs = ['aa:bb:cc:dd:ee:ff']
+  const from = traceLines.length
+  t.client.connect()
+  await advertiseAndSettle(t)
+  const lines = traceLines.slice(from)
+  check('restore: key restored from phone', lines.includes('dex key restored from phone for aa:bb:cc:dd:ee:ff') && lines.includes('dex bond key=1 oldBond=1'))
+  check('restore: stored-key login, no J-PAKE', !lines.includes('dex tx 3535 0a00') && t.events.glucose.length === 1)
+  check('restore: key and bond record back', mock.state.keyHex === hexs(key) && mock.bond && mock.bond.keyHex === hexs(key) && !mock.state.keyRestored)
+  t.client.stop()
+  mock.bondedMacs = []
+}
+
+// An uninstall wiped the bond file: the phone's key is still tried, and the
+// login keeps the bond Zepp OS kept.
+mock.phase = -1
+mock.state = { code: '1234', serial: '', slot: 3 }
+{
+  const key = new Uint8Array(16).fill(14)
+  const store = { json: JSON.stringify({ mac: 'aa:bb:cc:dd:ee:ff', code: '1234', serial: '', slot: 3, keyHex: hexs(key), pairGen: 2, at: 1 }), puts: [] }
+  t = await setup('1234', { code: '1234', key, bonded: true, egv: makeEgv({ txTime: 3000, seq: 10, age: 5, glucose: 133 }) }, null, phoneHooks(store))
+  mock.bondedMacs = []
+  const from = traceLines.length
+  t.client.connect()
+  await advertiseAndSettle(t)
+  const lines = traceLines.slice(from)
+  check('wiped: key restored from phone', lines.includes('dex key restored from phone for aa:bb:cc:dd:ee:ff (store wiped)') && lines.includes('dex bond key=1 oldBond=1'))
+  check('wiped: stored-key login, no J-PAKE', !lines.includes('dex tx 3535 0a00') && t.events.glucose.length === 1)
+  check('wiped: address back in the bond file', mock.bondedMacs.includes('aa:bb:cc:dd:ee:ff'))
+  t.client.stop()
+  mock.bondedMacs = []
+}
+
+// A wiped store and a backup of another sensor: not used, the watch pairs.
+mock.phase = -1
+mock.state = { code: '1234', serial: '', slot: 3 }
+{
+  const store = { json: JSON.stringify({ mac: 'aa:bb:cc:dd:ee:ff', code: '9999', serial: '', slot: 3, keyHex: '0e'.repeat(16), pairGen: 2, at: 1 }), puts: [] }
+  t = await setup('1234', { code: '1234', egv: makeEgv({ txTime: 3000, seq: 10, age: 5, glucose: 134 }) }, null, phoneHooks(store))
+  mock.bondedMacs = []
+  const from = traceLines.length
+  t.client.connect()
+  await advertiseAndSettle(t)
+  const lines = traceLines.slice(from)
+  check('wiped other: not restored', lines.includes('dex no phone key (other sensor)') && lines.includes('dex bond key=0 oldBond=0'))
+  check('wiped other: pairs', lines.includes('dex tx 3535 0a00') && t.events.glucose.length === 1)
+  t.client.stop()
+  mock.bondedMacs = []
+}
+
+// A backup of another sensor (other code) is not used: the watch pairs.
+mock.phase = -1
+mock.state = { code: '1234', serial: '', slot: 3 }
+{
+  const store = { json: JSON.stringify({ mac: 'aa:bb:cc:dd:ee:ff', code: '5678', serial: '', slot: 3, keyHex: '11'.repeat(16), pairGen: 2, at: 1 }), puts: [] }
+  const asked = []
+  t = await setup('1234', { code: '1234', egv: makeEgv({ txTime: 3000, seq: 10, age: 5, glucose: 133 }) }, null, phoneHooks(store, asked))
+  mock.bondedMacs = ['aa:bb:cc:dd:ee:ff']
+  const from = traceLines.length
+  t.client.connect()
+  await until(() => t.ble.scanning)
+  const lines = traceLines.slice(from)
+  check('restore: other sensor ignored', lines.includes('dex no phone key (other sensor)') && !mock.state.keyHex && asked.includes('DEX_KEYS'))
+  t.client.stop()
+  mock.bondedMacs = []
+}
+
+// A stored key the sensor refuses (auth 0) is cleared on the phone too.
+mock.phase = -1
+mock.state = { code: '1234', serial: '', slot: 3, keyHex: '00'.repeat(16), owned: true, pairGen: 2, bondOk: 'aa:bb:cc:dd:ee:ff' }
+{
+  const store = { json: 'x', puts: [] }
+  t = await setup('1234', { code: '1234', key: new Uint8Array(16).fill(9), bonded: true }, null, phoneHooks(store))
+  t.client.connect()
+  await advertiseAndSettle(t)
+  await until(() => store.puts.length > 0)
+  check('refused key: phone backup cleared', store.puts.includes('') && store.json === '' && mock.state.keyHex === '')
+  check('refused key: proven bond cleared', !mock.state.bondOk)
+  t.client.stop()
+}
+
+// 20 Dec (Active 3 Premium): Zepp OS reopened the page between tries and
+// the count never got past 2. It is kept in the state now: three refusals
+// on three new clients pause, and a Connect gets one try only.
+mock.phase = -1
+mock.state = { code: '1234', serial: '', mac: 'aa:bb:cc:dd:ee:ff' }
+{
+  const from = traceLines.length
+  for (let i = 0; i < 3; i++) {
+    t = await setup('1234', { code: '1234' })
+    mock.bondedMacs = ['aa:bb:cc:dd:ee:ff']
+    t.client.connect()
+    t.ble.current().buildFalse = 99
+    t.ble.current().orphans = []
+    await until(() => t.ble.scanning)
+    t.ble.advertise(ADVERT)
+    await until(() => t.ble.calls.filter((c) => c === 'build false').length >= 2)
+    t.ble.dropLink()
+    await until(() => !t.client.isBusy())
+    t.client.stop()
+  }
+  const lines = traceLines.slice(from)
+  check('relaunches: counted across clients', ['1/3', '2/3', '3/3'].every((k) => lines.includes('dex setup refused ' + k + ' (old bond)')))
+  check('relaunches: paused with the new status', mock.state.bondStale === 'aa:bb:cc:dd:ee:ff' && t.events.status.some((x) => x.indexOf('Sensor dropped the watch Bluetooth bond') === 0))
+  // Connect: one more try, refused again → paused at once.
+  clearDexcomPauses()
+  t = await setup('1234', { code: '1234' })
+  mock.bondedMacs = ['aa:bb:cc:dd:ee:ff']
+  t.client.connect()
+  t.ble.current().buildFalse = 99
+  t.ble.current().orphans = []
+  await until(() => t.ble.scanning)
+  t.ble.advertise(ADVERT)
+  await until(() => t.ble.calls.filter((c) => c === 'build false').length >= 2)
+  t.ble.dropLink()
+  await until(() => !t.client.isBusy())
+  check('relaunches: Connect try refused, paused again at once', mock.state.bondStale === 'aa:bb:cc:dd:ee:ff' && !t.ble.scanning && t.client.retryDueAt() === 0)
+  t.client.stop()
+  mock.bondedMacs = []
+}
+
+// A restored key on a bond the sensor already dropped: still counted.
+mock.phase = -1
+mock.state = { code: '1234', serial: '', slot: 3 }
+{
+  const store = { json: JSON.stringify({ mac: 'aa:bb:cc:dd:ee:ff', code: '1234', serial: '', slot: 3, keyHex: '22'.repeat(16), pairGen: 2, at: 1 }), puts: [] }
+  t = await setup('1234', { code: '1234' }, null, phoneHooks(store))
+  mock.bondedMacs = ['aa:bb:cc:dd:ee:ff']
+  const from = traceLines.length
+  t.client.connect()
+  t.ble.current().buildFalse = 99
+  t.ble.current().orphans = []
+  await until(() => t.ble.scanning)
+  t.ble.advertise(ADVERT)
+  await until(() => t.ble.calls.filter((c) => c === 'build false').length >= 2)
+  t.ble.dropLink()
+  await until(() => !t.client.isBusy())
+  const lines = traceLines.slice(from)
+  check('restored key, dropped bond: counted', lines.includes('dex key restored from phone for aa:bb:cc:dd:ee:ff') && lines.includes('dex setup refused 1/3 (old bond)'))
+  t.client.stop()
+  mock.bondedMacs = []
+}
+
+// 22 Dec (Bip Max): with a stored key Zepp OS refused every setup (build
+// false, nothing to free) for 6 hours, silently; a watch restart cleared it.
+// Counted across clients now: the 1st says what happened, the 2nd asks for a
+// restart (onBleStuck once); retries go on; a prepared setup resets it.
+mock.phase = -1
+{
+  const key = new Uint8Array(16).fill(21)
+  mock.state = { code: '1234', serial: '', slot: 3, keyHex: hexs(key), owned: true, pairGen: 2, mac: 'aa:bb:cc:dd:ee:ff' }
+  mock.bondedMacs = ['aa:bb:cc:dd:ee:ff']
+  let stuck = 0
+  const from = traceLines.length
+  const statuses = []
+  for (let i = 0; i < 2; i++) {
+    t = await setup('1234', { code: '1234', key, bonded: false, bondByte: 2 }, null, { onBleStuck: () => stuck++ })
+    t.client.connect()
+    t.ble.current().buildFalse = 99
+    t.ble.current().orphans = []
+    await until(() => t.ble.scanning)
+    t.ble.advertise(ADVERT)
+    await until(() => t.ble.calls.filter((c) => c === 'build false').length >= 2)
+    t.ble.dropLink()
+    await until(() => !t.client.isBusy())
+    statuses.push(t.events.status.slice())
+    if (i === 0) check('key refused 1: no restart hint yet', stuck === 0 && statuses[0].some((x) => x.indexOf('Sensor found · watch Bluetooth refused the link') >= 0))
+    check('key refused: retry planned, no pause', t.client.retryDueAt() > 0 && !mock.state.bondStale)
+    t.client.stop()
+  }
+  const lines = traceLines.slice(from)
+  check('key refused: counted across clients', lines.includes('dex setup refused with key 1') && lines.includes('dex setup refused with key 2'))
+  check('key refused 2: restart hint and onBleStuck once', stuck === 1 && statuses[1].some((x) => x.indexOf('Restart the watch') >= 0))
+  // After the restart the setup prepares again: the count is reset.
+  t = await setup('1234', { code: '1234', key, bonded: false, bondByte: 2, egv: makeEgv({ txTime: 3000, seq: 10, age: 290, glucose: 120 }) })
+  const from2 = traceLines.length
+  t.client.connect()
+  await advertiseAndSettle(t)
+  const tail = traceLines.slice(from2)
+  check('prepared setup resets the count', !mock.state.keyRefusedN && t.events.glucose.length === 1)
+  check('glucose trace has the age', tail.includes('dex glucose 120 seq 10 age 290s'))
+  check('old reading flagged', tail.includes('dex egv old 290s: advert before the new reading'))
+  t.client.stop()
+  mock.bondedMacs = []
 }
 
 console.log(n, 'client checks')
