@@ -12,14 +12,20 @@
  * Step 3 asks the sensor for its first J-PAKE packet only. The watch sends
  * nothing back, so the sensor drops the half-done exchange when the link
  * closes. The trace is what "Send log" copies.
+ *
+ * Nothing above starts by itself: "Run check" does it. "Keep-alive test" only
+ * arms one test in the Dexcom client (keepAliveTest in dexcom-client.js),
+ * which runs after the next normal reading.
  */
 
-import { createWidget, widget, align, prop } from '@zos/ui'
+import { createWidget, deleteWidget, widget, align, prop } from '@zos/ui'
+import * as hmBle from '@zos/ble'
 import { BLEMaster } from '../lib/ble-master'
 import { trace } from '../shared/trace'
 import { deviceName, ensureBlePermission, formatMac, toBytes, uuidTail } from '../shared/ble-util'
 import { getPause, setPause, timeScalarMul } from '../shared/dexcom/p256'
 import { bytesToHex, pakeCommand } from '../shared/dexcom/frames'
+import { getDexcomState, saveDexcomState } from '../shared/session'
 
 const SERVICE = 'f8083532-849e-531c-c594-30f1f86a4ea5'
 const AUTH = 'f8083535-849e-531c-c594-30f1f86a4ea5'
@@ -83,6 +89,34 @@ function wait(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
+/**
+ * Every name the firmware's @zos/ble has, a few per trace line. The docs list
+ * no call to remove a Bluetooth bond; an undocumented one would show here.
+ * Names only: nothing unknown is called.
+ */
+function traceBleNames() {
+  const names = []
+  const add = (list) => {
+    for (let i = 0; i < list.length; i++) if (names.indexOf(list[i]) < 0) names.push(list[i])
+  }
+  const sources = [hmBle, hmBle && hmBle.default]
+  for (let i = 0; i < sources.length; i++) {
+    const o = sources[i]
+    if (!o) continue
+    try {
+      add(Object.getOwnPropertyNames(o))
+      const proto = Object.getPrototypeOf(o)
+      if (proto && proto !== Object.prototype) add(Object.getOwnPropertyNames(proto))
+    } catch (e) {}
+  }
+  names.sort()
+  try {
+    trace('spike ble api ' + names.length)
+    for (let i = 0; i < names.length; i += 6) trace('spike ble api ' + names.slice(i, i + 6).join(' '))
+  } catch (e) {}
+  return names
+}
+
 function cleanup() {
   if (scanTimer) {
     clearTimeout(scanTimer)
@@ -106,11 +140,11 @@ Page({
       x: 16,
       y: 48,
       w: 400,
-      h: 420,
+      h: 250,
       color: 0xffffff,
       text_size: 22,
       align_h: align.LEFT,
-      text: 'Dexcom check\nstarting'
+      text: 'Dexcom check'
     })
     const lines = []
     const say = (line) => {
@@ -124,12 +158,64 @@ Page({
       } catch (e) {}
     }
     destroyed = false
-    const bench = numberBench()
-    say('20k mul-add: double ' + bench.dbl + ' ms, int ' + bench.int + ' ms')
-    say('timing P-256 mul…')
-    this.start(say).catch((e) => {
-      say('stopped: ' + ((e && e.message) || e))
-      cleanup()
+    const names = traceBleNames()
+    const bondNames = names.filter((n) => /unpair|bond|forget|remove.*(dev|pair)|del.*(dev|pair)/i.test(n))
+    say('ble api ' + names.length + ' names' + (bondNames.length ? ': ' + bondNames.join(' ') : ', no unpair'))
+    let buttons = []
+    const button = (y, text, onTap) => {
+      buttons.push(
+        createWidget(widget.BUTTON, {
+          x: 66,
+          y: y,
+          w: 300,
+          h: 60,
+          radius: 30,
+          normal_color: 0x2a2a2a,
+          press_color: 0x4a4a4a,
+          color: 0xffffff,
+          text_size: 24,
+          text: text,
+          click_func: () => setTimeout(onTap, 80)
+        })
+      )
+    }
+    const clearButtons = () => {
+      const list = buttons
+      buttons = []
+      for (let i = 0; i < list.length; i++) {
+        try {
+          deleteWidget(list[i])
+        } catch (e) {}
+      }
+    }
+    button(310, 'Run check', () => {
+      if (!buttons.length) return
+      clearButtons()
+      const bench = numberBench()
+      say('20k mul-add: double ' + bench.dbl + ' ms, int ' + bench.int + ' ms')
+      say('timing P-256 mul…')
+      this.start(say).catch((e) => {
+        say('stopped: ' + ((e && e.message) || e))
+        cleanup()
+      })
+    })
+    // The first tap only warns; the second arms the test.
+    let warned = false
+    button(380, 'Keep-alive test', () => {
+      if (!buttons.length) return
+      if (!warned) {
+        warned = true
+        say('Keep-alive test: untested, it may disturb the pairing. Tap again to run it once.')
+        return
+      }
+      const st = getDexcomState()
+      if (!st.keyHex) {
+        say('no paired Dexcom sensor')
+        return
+      }
+      saveDexcomState({ ...st, keepTest: true })
+      clearButtons()
+      say('keep-alive test armed: runs after the next reading. Go back and wait.')
     })
   },
 

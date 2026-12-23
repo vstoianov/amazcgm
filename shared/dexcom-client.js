@@ -33,11 +33,12 @@ import {
   saveWatchBond,
   getBondedMacs,
   markBondedMac,
+  repairRefusedBondMark,
   getRetiredMacs,
   unretireMac,
   getBlePids
 } from './session'
-import { DEXCOM_MODE, dexcomMode, dexcomPauseIn, dexcomSlot, isDexcomSensor, SENSOR_TYPE, staleAfterMs } from './sensor-config'
+import { DEXCOM_MODE, autoPairAllowed, dexcomMode, dexcomPauseIn, dexcomSlot, isDexcomSensor, SENSOR_TYPE, staleAfterMs } from './sensor-config'
 import { getPause, pauseStats, setPause } from './dexcom/p256.js'
 import { nextBroadcastIn, tickStartDue } from './relaunch-timing'
 import {
@@ -79,27 +80,76 @@ const NOTIFY_CCCD = '0100'
 
 const PERIOD_MS = 5 * 60 * 1000
 const WAKE_EARLY_MS = 10000
-// A build false that had nothing to free and got no prepare is built once
-// more. Zepp can still prepare after build false (~1 s on working watches),
-// so wait well past that; the sensor hangs up after about 10 s.
-const REBUILD_DELAY_MS = 4000
+// First pairing: a build false that had nothing to free is built again under
+// a new name. Zepp can still prepare after build false (~1 s on working
+// watches), so wait past that; the sensor hangs up after about 10 s.
+const REBUILD_DELAY_MS = 1500
 // A pairing link the sensor drops this soon after the profile start, with
 // no prepare: the stale bond Zepp OS kept after an uninstall encrypts the
 // link at once and the sensor hangs up (Bip Max, 21 Dec: build ok, then
 // link down +0s). Counted like a refused setup.
 const INSTANT_DROP_MS = 1500
-// Pairing sessions in a row whose profile setup was refused (build false,
-// no prepare) on an address the watch keeps an old bond for: the sensor
-// dropped that bond, so Zepp OS cannot even set the link up.
+// Pairing sessions in a row that built and then dropped at once
+// (INSTANT_DROP_MS): the watch may keep an old bond for that sensor. A build
+// false says nothing about a bond: on an Active 3 Premium (23 Dec) two
+// sensors and the phone were refused alike, until the watch was restarted.
 const SETUP_REFUSED_LIMIT = 3
-// Stored-key sessions in a row whose setup Zepp OS refused (build false, no
-// prepare, or an instant drop). Bip Max, 22 Dec: 6 hours of this, every
-// 5 minutes, until a watch restart cleared it.
-const KEY_REFUSED_LIMIT = 2
+// Sessions in a row, pairing or stored key and on any address, whose setup
+// Zepp OS refused (build false, no prepare). Something an earlier link left
+// behind blocks every setup until a watch restart (Bip Max, 22 Dec: 6 hours;
+// Active 3 Premium: since 13 Dec, cleared by restarts on 23 Dec).
+// The first is rebuilt under a new profile name, the second starts a new BLE
+// object (22 Dec, 21:12: an app restart did not help); then the alarm.
+const KEY_REFUSED_LIMIT = 3
+const FULL_RESET_AT = 2
+// A link that was never established reports "connected" and drops 182-221 ms
+// later. Build the GATT profile only after that: a profile built on such a
+// link can stay in Zepp OS and block every later build until a reboot.
+const LINK_SETTLE_MS = 300
+// No prepare by then (good sessions: 1.2-2.7 s): free the profile while the
+// link is still up. After the link dies Zepp OS no longer finds it (21:07:58).
+const PREPARE_GIVE_UP_MS = 5000
+// An early-drop retry connects by address, without a scan: one packet from
+// the sensor is enough instead of two. Scans again after misses in a row.
+const DIRECT_CONNECT_MS = 2000
+const DIRECT_MISS_LIMIT = 2
+// Keep-alive test: how long the link may be held to see when the sensor drops it.
+const KEEP_TEST_MS = 120000
+// Stored-key link the sensor drops at once (build ok, link down ~190 ms after
+// connected, no prepare: 3 of 8 broadcasts on a Bip Max, 22 Dec). The link
+// was probably never established, so the sensor should still be advertising
+// (~6.5 s per broadcast): scan and connect again in the same broadcast.
+const DROP_RETRY_LIMIT = 5
+const DROP_RETRY_WINDOW_MS = 8000
+const DROP_SCAN_MS = 8000
+// Broadcasts in a row missed that way before the user gets a hint. Not a
+// stuck Bluetooth: the same watch read again later without a restart.
+const DROP_HINT_LIMIT = 6
+const DROP_TEXT = 'Sensor dropped the link'
+const DROP_HINT_TEXT = 'Sensor keeps dropping the link\nMove closer, or restart the watch'
+// auth 0 / bond 3 in a row (separate broadcasts) before a key that has
+// logged in is dropped. One refusal right after a link loss cost the key,
+// and with the bond record kept the watch then stopped with REBOND_TEXT
+// until Connect (Bip Max, 22 Dec).
+const AUTH_REFUSED_LIMIT = 2
+// While paused for a rebond, ask the phone for the bond's key this often.
+const REBOND_PHONE_EVERY_MS = 5 * 60 * 1000
+// Proven bond: 3534 without mstPair. It usually comes on in 0.3-0.9 s; a poor
+// link needs longer. At 1.5 s the watch gave up and called mstPair, and the
+// pairing popup froze the app for 20 minutes (Bip Max, 22 Dec, 19:18). So
+// mstPair comes back only after this many sessions in a row without 3534.
+const SELF_ENCRYPT_WAIT_MS = 5000
+const SELF_RETRY_MS = 1000
+const ENC_SELF_FAIL_LIMIT = 3
+// After a reading the sensor hangs up by itself in 2-3 s. Wait for that
+// before disconnecting: links dropped early more often after the watch had
+// ended the link itself (22 Dec; a small sample, not proven).
+const LINGER_MS = 6000
 // A reading older than this when it arrives (see the glucose trace).
 const EGV_OLD_S = 120
 const KEY_REFUSED_TEXT = 'Sensor found · watch Bluetooth refused the link'
-const KEY_REFUSED_STUCK_TEXT = 'Watch Bluetooth refuses the sensor\nRestart the watch'
+const KEY_REFUSED_STUCK_TEXT = 'Watch Bluetooth is blocked\nRestart the watch, again if needed'
+const SETTING_UP_TEXT = 'Sensor found, setting up…'
 /** Scan window when the advert phase is known, and when it is not. */
 const SCAN_KNOWN_MS = 75000
 const SCAN_UNKNOWN_MS = PERIOD_MS + 30000
@@ -216,10 +266,14 @@ const ACCEPT_TEXT = 'Accept the pairing request now'
  * either (Zepp OS cannot replace the old bond): only a factory reset clears it.
  */
 const BOND_LOST_TEXT = 'Bluetooth bond lost\nTap Connect to pair again'
-const BOND_STALE_TEXT = 'Sensor dropped the watch Bluetooth bond\nNext sensor pairs normally'
+const BOND_STALE_TEXT = 'Sensor dropped the Bluetooth bond\nTap Connect, then accept the popup'
+/** Replacing the bond through the popup was tried and did not hold. */
+const REPLACE_FAILED_TEXT = 'Watch keeps an old bond\nFactory reset, or wait for next sensor'
+/** A replacement asked with Connect is tried this long: the user must be there. */
+const REPLACE_WINDOW_MS = 20 * 60 * 1000
 /** Setup refusals on one address count together for this long (state). */
 const REFUSED_WINDOW_MS = 2 * 60 * 60 * 1000
-const REBOND_TEXT = 'Pairing again will break the Bluetooth bond\nTap Connect to pair anyway'
+const REBOND_TEXT = 'Sensor key lost · pairing again may break the bond\nTap Connect to pair anyway'
 /**
  * The sensor had our key and refused the slot (18:56–19:31, slot 02 taken
  * back by the Dexcom app on the phone). Retrying only makes it hang up.
@@ -384,6 +438,8 @@ export function createDexcomClient(initialHooks) {
   // their ACL slots) are freed once per run and after a failed setup.
   let bootResetDone = false
   let setupFailed = false
+  // The next session starts with a new BLE object (FULL_RESET_AT).
+  let fullReset = false
   // Last setup: build false, then no prepare (see SETUP_REFUSED_LIMIT).
   let setupRefused = false
   // Last setup: the link dropped within INSTANT_DROP_MS, no prepare.
@@ -392,6 +448,35 @@ export function createDexcomClient(initialHooks) {
   let popupOpen = false
   // Shown under the scan text while stored-key setups are refused.
   let refusedNote = ''
+  // Early-drop retry the running session is (0: a normal session), and when
+  // this broadcast's first session found the sensor.
+  let dropTry = 0
+  let dropFoundAt = 0
+  let dropMac = ''
+  // Direct connects missed in a row, and one that must scan after a miss.
+  let directMisses = 0
+  let scanNext = false
+  // Ends the settle wait when the link drops (set while it runs).
+  let settleAbort = null
+  // The session that sent the keep-alive test.
+  let keepTestGen = 0
+  // The running session: when it found the sensor (0: not yet), and whether
+  // it logs in with a stored key.
+  let foundMs = 0
+  let foundWithKey = false
+  // Connecting (between found and the link), and the last mstPair.
+  let connecting = false
+  let pairedAt = 0
+  // The session whose link waits for the sensor to hang up (lingerLink).
+  let lingerGen = 0
+  let lingerAt = 0
+  let lingerTimer = null
+  // rebondPhoneTry: last ask, and one ask at a time.
+  let lastRebondAskAt = 0
+  let rebondAsking = false
+  // Bond address whose key the phone does not have either: the watch may
+  // pair again by itself (autoPairAllowed).
+  let autoPairReady = ''
   let popupShownAt = 0
   const popup = {
     isOpen: () => popupOpen,
@@ -439,7 +524,7 @@ export function createDexcomClient(initialHooks) {
     const list = Array.isArray(saved) ? saved.slice() : []
     if (list.indexOf(String(name)) >= 0) return
     list.push(String(name))
-    while (list.length > 4) list.shift()
+    while (list.length > 6) list.shift()
     patchState({ profileNames: list })
   }
 
@@ -497,6 +582,12 @@ export function createDexcomClient(initialHooks) {
     quiet('resetNative ' + why + ' pids=' + pids)
   }
 
+  /** mstPair, with its time (see uiPaused). */
+  function askPair() {
+    pairedAt = Date.now()
+    return ble.pair ? !!ble.pair() : false
+  }
+
   function alive(gen) {
     return wanted && !stopping && gen === generation
   }
@@ -519,15 +610,88 @@ export function createDexcomClient(initialHooks) {
 
   /**
    * The watch shares a bond with this sensor, but the key that goes with it
-   * is gone. Pairing again makes the sensor drop its bond while the watch
-   * keeps its copy (19:52 → 19:56, the first good bond lost), and Zepp OS
-   * cannot remove it. So only a Connect tap pairs again (releaseWatchBond).
+   * is gone. Once the phone has said it has no key either (autoPairReady),
+   * the watch pairs again by itself, once: the bond step on a bonded address
+   * sends no 07, which is what broke the bond (10:26). After that try only a
+   * Connect tap pairs again (releaseWatchBond).
    */
   function rebondPaused(s) {
     const bond = bondFor(s)
     if (!bond) return false
     const state = getDexcomState()
-    return !(state.keyHex && state.keyHex === bond.keyHex)
+    if (state.keyHex && state.keyHex === bond.keyHex) return false
+    return !(autoPairReady && autoPairReady === String(bond.mac).toLowerCase() && autoPairAllowed(state, bond, s))
+  }
+
+  /**
+   * The key is gone but nothing dropped it on purpose (keyDropWhy empty):
+   * the state file was lost or cut short (a page killed while writing it),
+   * while the bond record still holds the key the bond was made with.
+   * Logging in with that key keeps the bond, so it is used again.
+   */
+  function keyFromBondRecord(s) {
+    const st = getDexcomState()
+    if (st.keyHex || st.keyDropWhy) return false
+    const bond = bondFor(s)
+    if (!bond || !/^[0-9a-f]{32}$/i.test(String(bond.keyHex || ''))) return false
+    const slot = dexcomSlot(s)
+    if (bond.slot != null && Number(bond.slot) !== slot) return false
+    patchState({
+      code: String((s && s.code) || ''),
+      serial: String((s && s.serial) || bond.serial || st.serial || ''),
+      mac: String(bond.mac || '').toLowerCase(),
+      keyHex: bond.keyHex,
+      slot: slot,
+      pairGen: PAIR_GEN,
+      owned: true,
+      noData: 0,
+      authRefusedN: 0
+    })
+    quiet('key restored from bond record')
+    return true
+  }
+
+  /** Paused only because the bond's key is gone (no stored pause). */
+  function onlyRebond(s) {
+    return !storedPause(s) && rebondPaused(s)
+  }
+
+  /**
+   * While paused for a rebond, the phone may still keep the key the bond was
+   * made with (a backup from before it was lost). Asked at most every
+   * REBOND_PHONE_EVERY_MS; only that exact key is taken.
+   */
+  async function rebondPhoneTry(s) {
+    if (!hooks.onAssist || rebondAsking) return
+    const now = Date.now()
+    if (lastRebondAskAt && now - lastRebondAskAt < REBOND_PHONE_EVERY_MS) return
+    const bond = bondFor(s)
+    if (!bond) return
+    lastRebondAskAt = now
+    rebondAsking = true
+    let restored = null
+    try {
+      restored = await restoreKey(s, dexcomSlot(s), bond.keyHex)
+    } catch (e) {}
+    rebondAsking = false
+    if (!wanted || stopping) return
+    const auto = autoPairAllowed(getDexcomState(), bond, s)
+    if (restored) {
+      patchState({ code: String((s && s.code) || ''), keyDropWhy: '' })
+    } else if (lastPhoneOkAt < now) {
+      // No answer. A pairing needs the phone too, so ask again soon.
+      if (auto) lastRebondAskAt = now - REBOND_PHONE_EVERY_MS + PHONE_RETRY_MS
+      return
+    } else if (auto) {
+      autoPairReady = String(bond.mac).toLowerCase()
+      quiet('no key anywhere: pairing again by itself, once')
+    } else {
+      return
+    }
+    if (paused && !pauseText(getSensor())) {
+      paused = false
+      cycle()
+    }
   }
 
   /** The value slotRefused holds for this code and slot. */
@@ -557,14 +721,17 @@ export function createDexcomClient(initialHooks) {
     // The same rule the background service reads (dexcomPauseIn).
     const why = storedPause(s)
     if (why === 'slot') return dexcomMode(s) === DEXCOM_MODE.PRIMARY ? SLOT_TAKEN_PRIMARY : SLOT_TAKEN_WATCH
-    if (why === 'bondstale') return BOND_STALE_TEXT
+    const st = getDexcomState()
+    if (why === 'bondstale') return st.replaceTried && st.replaceTried === st.bondStale ? REPLACE_FAILED_TEXT : BOND_STALE_TEXT
     if (why === 'bondlost') {
       const bond = bondFor(s)
+      if (bond && st.replaceTried && st.replaceTried === String(bond.mac).toLowerCase()) return REPLACE_FAILED_TEXT
       return bond && bond.overOld ? BOND_STALE_TEXT : BOND_LOST_TEXT
     }
     if (why === 'code') return 'Pairing code rejected\nCheck the code, then Sync'
     if (why === 'key') return KEY_REJECTED_PRIMARY
-    if (rebondPaused(s)) return REBOND_TEXT
+    // Before its own try the watch only waits for the phone's answer.
+    if (rebondPaused(s)) return hooks.onAssist && autoPairAllowed(st, bondFor(s), s) ? PHONE_NEEDED : REBOND_TEXT
     return ''
   }
 
@@ -702,7 +869,7 @@ export function createDexcomClient(initialHooks) {
       },
       log: log,
       bond() {
-        return ble.pair ? !!ble.pair() : false
+        return askPair()
       },
       dropped() {
         return ble.takeDroppedWrites ? ble.takeDroppedWrites() : 0
@@ -785,7 +952,7 @@ export function createDexcomClient(initialHooks) {
 
   function scanOnce(gen, s) {
     const known = loadAdvertPhase() >= 0
-    const ms = known ? SCAN_KNOWN_MS : SCAN_UNKNOWN_MS
+    const ms = dropTry ? DROP_SCAN_MS : known ? SCAN_KNOWN_MS : SCAN_UNKNOWN_MS
     const storedMac = getDexcomState().mac
     // Earlier sensors, unless one is the current sensor's stored address.
     let retired = []
@@ -879,9 +1046,32 @@ export function createDexcomClient(initialHooks) {
     })
   }
 
-  function connectMac(gen, mac) {
+  /**
+   * The link must live LINK_SETTLE_MS before a profile is built on it.
+   * false: it dropped (never established).
+   */
+  function linkSettled(gen) {
+    return new Promise((resolve) => {
+      if (droppedGen === gen) {
+        resolve(false)
+        return
+      }
+      const timer = later(LINK_SETTLE_MS, () => {
+        settleAbort = null
+        resolve(droppedGen !== gen)
+      })
+      settleAbort = () => {
+        settleAbort = null
+        cancelLater(timer)
+        resolve(false)
+      }
+    })
+  }
+
+  function connectMac(gen, mac, limitMs) {
     return new Promise((resolve, reject) => {
       let done = false
+      let timedOut = false
       let timer = null
       const finish = (err) => {
         if (done) return
@@ -894,6 +1084,20 @@ export function createDexcomClient(initialHooks) {
       connectId = -1
       try {
         started = ble.connect(mac, (result) => {
+          if (done && timedOut) {
+            // Our timeout gave this connect up. If it comes up after all and
+            // no link of ours is up or on its way, do not leave it open.
+            const id = Number(result && (result.connect_id != null ? result.connect_id : result.raw_id))
+            const up = result && (result.connected || result.status === 'stale-connected')
+            if (up && !linkGen && !connecting) {
+              quiet('late connect dropped id=' + id)
+              try {
+                if (ble.disconnectId && id >= 0) ble.disconnectId(id)
+                else ble.disconnect()
+              } catch (e) {}
+            }
+            return
+          }
           if (done) {
             // Later calls report the link going down.
             if (!(result && result.connected) && linkGen === gen && droppedGen !== gen) {
@@ -903,6 +1107,8 @@ export function createDexcomClient(initialHooks) {
               // CCCD and profile waits end now instead of after their timeouts.
               for (const w of descWaiters.slice()) w.finish(-4)
               if (profileAbort) profileAbort()
+              if (settleAbort) settleAbort()
+              if (lingerGen === gen) endLinger('ended by sensor')
             }
             return
           }
@@ -933,8 +1139,18 @@ export function createDexcomClient(initialHooks) {
         finish(flowError('connect', 'connect failed'))
         return
       }
-      timer = later(20000, () => finish(flowError('connect', 'connect timeout')))
+      timer = later(limitMs || 20000, () => {
+        timedOut = !done
+        finish(flowError('connect', 'connect timeout'))
+      })
     })
+  }
+
+  /** See BLEMaster.trackInstance: only while the link is up. */
+  function trackInstance(profile) {
+    if (!ble.trackInstance) return
+    const ptr = ble.trackInstance(profile.profile, profile.id)
+    quiet('instance ' + (ptr == null ? 'none' : 'p=' + ptr))
   }
 
   async function prepareProfile(gen, pairFlag, sensorMac, pairing) {
@@ -969,13 +1185,13 @@ export function createDexcomClient(initialHooks) {
       let buildFalse = false
       let prepareSeen = false
       let rebuildTimer = null
-      // Any build in this setup came back false (survives the rebuild flag reset).
-      let buildSeenFalse = false
+      let giveUpTimer = null
       const finish = (err) => {
         if (settled) return
         settled = true
         cancelLater(timer)
         cancelLater(rebuildTimer)
+        cancelLater(giveUpTimer)
         profileAbort = null
         if (err) reject(err)
         else resolve()
@@ -987,7 +1203,7 @@ export function createDexcomClient(initialHooks) {
       }
       profileAbort = () => {
         if (!settled) quiet('prepare none +' + Math.round((Date.now() - startedAt) / 1000) + 's')
-        if (!settled && buildSeenFalse && !prepareSeen) setupRefused = true
+        if (!settled && buildFalse && !prepareSeen) setupRefused = true
         if (!settled && !prepareSeen && Date.now() - startedAt < INSTANT_DROP_MS) instantDrop = true
         finish(flowError('link', 'link lost'))
       }
@@ -995,13 +1211,11 @@ export function createDexcomClient(initialHooks) {
         if (settled) return
         if (!response.success) {
           if (response.code === 'BUILD_FALSE' || response.code === 'BUILD_OK') {
-            if (response.code === 'BUILD_FALSE') {
-              buildFalse = true
-              buildSeenFalse = true
-            }
+            if (response.code === 'BUILD_FALSE') buildFalse = true
             if (!buildTraced) {
               buildTraced = true
               quiet(response.code === 'BUILD_OK' ? 'build ok' : 'build false')
+              if (response.code === 'BUILD_OK') trackInstance(profile)
             }
             return
           }
@@ -1017,12 +1231,25 @@ export function createDexcomClient(initialHooks) {
         }
         profilePrepared = true
         const stOk = getDexcomState()
-        if (stOk.refusedN || stOk.keyRestored || stOk.keyRefusedN) {
-          patchState({ refusedN: 0, refusedMac: '', keyRestored: false, keyRefusedN: 0, keyRefusedMac: '' })
+        if (stOk.refusedN || stOk.keyRestored || stOk.keyRefusedN || stOk.keyDropN) {
+          patchState({ refusedN: 0, refusedMac: '', keyRestored: false, keyRefusedN: 0, keyRefusedMac: '', keyDropN: 0 })
         }
         refusedNote = ''
         quiet('prepare-ok ' + (Date.now() - startedAt) + 'ms')
+        if (dropTry) quiet('early drop recovered (retry ' + dropTry + ')')
         finish(null)
+      }
+      // Nothing found to free. The leftover may hold only its own name: build
+      // again under a new one.
+      const rebuildRenamed = () => {
+        const n = (Number(getDexcomState().keyRefusedN) || 0) + 2
+        profile.profile = String(profile.profile) + '-' + n
+        rememberProfileName(profile.profile)
+        buildFalse = false
+        buildTraced = true
+        ble.startListener(profile, onListen)
+        quiet('rebuild name=' + profile.profile + ' ' + (buildFalse ? 'false' : 'ok'))
+        if (!buildFalse) trackInstance(profile)
       }
       ble.startListener(profile, onListen)
       // build false: Zepp still holds a profile for this connect id. Free it
@@ -1040,23 +1267,31 @@ export function createDexcomClient(initialHooks) {
           buildFalse = false
           buildTraced = false
           ble.startListener(profile, onListen)
+        } else if (!pairing) {
+          rebuildRenamed()
         } else {
-          // Nothing to free: Zepp's prepare can miss a build ("profile creation
-          // doesn't always trigger mstOnPrepare", easy-ble). Build once more
-          // if nothing came by then.
           rebuildTimer = later(REBUILD_DELAY_MS, () => {
             rebuildTimer = null
             if (settled || prepareSeen || droppedGen === gen || !alive(gen)) return
-            buildFalse = false
-            buildTraced = true
-            // A pairing asks the OS to bond anyway (io.bond): asking with the
-            // build lets Zepp OS replace a key the sensor no longer has.
-            // A stored-key session never asks (no bond prompt).
-            if (pairing) profile.pair = true
-            ble.startListener(profile, onListen)
-            quiet('rebuild' + (pairing ? ' pair=1' : '') + ' ' + (buildFalse ? 'false' : 'ok'))
+            rebuildRenamed()
           })
         }
+      }
+      if (!settled) {
+        giveUpTimer = later(PREPARE_GIVE_UP_MS, () => {
+          giveUpTimer = null
+          if (settled || prepareSeen || droppedGen === gen || !alive(gen)) return
+          quiet('prepare none +' + Math.round((Date.now() - startedAt) / 1000) + 's, giving up')
+          if (buildFalse) setupRefused = true
+          // Before the teardown disconnects.
+          let freed = false
+          try {
+            freed = ble.destroyTracked ? !!ble.destroyTracked() : false
+          } catch (e) {}
+          if (freed) quiet('instance freed')
+          else freeOrphans('give-up', profileNames([profile.profile]), [profile.id, 0, 1], true)
+          finish(flowError('gatt', 'No Bluetooth setup reply'))
+        })
       }
       timer = later(20000, () => finish(flowError('gatt', 'GATT timeout')))
     })
@@ -1115,13 +1350,18 @@ export function createDexcomClient(initialHooks) {
   }
 
   /** track.on is set once 3534 switched on (the link is encrypted). */
-  async function readGlucose(gen, io, waitForBond, pairOnRefuse, track) {
-    let st = await cccd(gen, CONTROL, CONTROL_CCCD)
+  /**
+   * opts.firstWaitMs: the first 3534 wait (a proven bond trying
+   * without mstPair); opts.retryMs: pause before 3534 is tried again.
+   */
+  async function readGlucose(gen, io, waitForBond, pairOnRefuse, track, opts) {
+    const o = opts || {}
+    let st = await cccd(gen, CONTROL, CONTROL_CCCD, o.firstWaitMs)
     if (st !== 0 && pairOnRefuse && droppedGen !== gen && alive(gen)) {
       // bond 1 but the link is not encrypted yet: ask the OS once.
       let ok = false
       try {
-        ok = ble.pair ? !!ble.pair() : false
+        ok = askPair()
       } catch (e) {}
       quiet('mstPair ' + ok + ' (3534 refused)')
       pairOnRefuse()
@@ -1134,7 +1374,8 @@ export function createDexcomClient(initialHooks) {
       // an unanswered one has already taken its 3 s.
       for (let i = 1; st !== 0 && i < Math.ceil(RECONNECT_BOND_WAIT_MS / CCCD_WAIT_MS); i++) {
         if (droppedGen === gen) throw flowError('link', 'link lost')
-        if (st !== -1) await delay(CCCD_WAIT_MS)
+        if (o.retryMs) await delay(o.retryMs)
+        else if (st !== -1) await delay(CCCD_WAIT_MS)
         if (!alive(gen)) throw stopped()
         // A popup that came up meanwhile: wait for the user first.
         if (popupOpen) await waitForPopup(gen, 0)
@@ -1236,9 +1477,13 @@ export function createDexcomClient(initialHooks) {
       return
     }
     if (paused) {
-      if (!pauseText(getSensor())) {
+      const ps = getSensor()
+      keyFromBondRecord(ps)
+      if (!pauseText(ps)) {
         paused = false
         cycle()
+      } else if (onlyRebond(ps)) {
+        rebondPhoneTry(ps)
       }
       return
     }
@@ -1319,7 +1564,7 @@ export function createDexcomClient(initialHooks) {
   /** A key and what belongs to it are dropped together; why is logged. */
   function keyCleared(why, extra) {
     if (getDexcomState().keyHex) quiet('key dropped: ' + why)
-    return patchState({ keyHex: '', owned: false, noData: 0, bondOk: '', keyRefusedN: 0, keyRefusedMac: '', ...(extra || {}) })
+    return patchState({ keyHex: '', owned: false, noData: 0, bondOk: '', keyRefusedN: 0, keyRefusedMac: '', keyDropN: 0, authRefusedN: 0, keepTest: false, keyDropWhy: why, ...(extra || {}) })
   }
 
   /** Records the OS bond for the stored key (once per key). */
@@ -1335,6 +1580,7 @@ export function createDexcomClient(initialHooks) {
       serial: String((s && s.serial) || st.serial || ''),
       code: String((s && s.code) || ''),
       keyHex: keyHex,
+      slot: Number(st.slot),
       at: Date.now()
     }
     if (kept) record.overOld = false
@@ -1356,7 +1602,7 @@ export function createDexcomClient(initialHooks) {
    * phone backup, when it belongs to this sensor, code and slot. A login
    * with it keeps the bond; pairing again would make the sensor drop it.
    */
-  async function restoreKey(s, slot) {
+  async function restoreKey(s, slot, bondKey) {
     const reply = await askPhone('GET_DEXKEY', {}, ASSIST_PING_MS)
     let rec = null
     try {
@@ -1380,8 +1626,13 @@ export function createDexcomClient(initialHooks) {
       quiet(reply ? 'no phone key' + (rec ? ' (other sensor)' : '') : 'no phone key (no reply)')
       return null
     }
-    patchState({ mac: mac, keyHex: rec.keyHex, owned: true, slot: slot, pairGen: PAIR_GEN, noData: 0, keyRestored: true })
-    saveWatchBond({ mac: mac, serial: String(rec.serial || ''), code: String(rec.code || ''), keyHex: rec.keyHex, at: Date.now(), overOld: false })
+    // While paused for a rebond only the key the bond was made with helps.
+    if (bondKey && String(rec.keyHex).toLowerCase() !== String(bondKey).toLowerCase()) {
+      quiet('no phone key (bond key differs)')
+      return null
+    }
+    patchState({ mac: mac, keyHex: rec.keyHex, owned: true, slot: slot, pairGen: PAIR_GEN, noData: 0, keyRestored: true, keyDropWhy: '', authRefusedN: 0 })
+    saveWatchBond({ mac: mac, serial: String(rec.serial || ''), code: String(rec.code || ''), keyHex: rec.keyHex, slot: slot, at: Date.now(), overOld: false })
     quiet('key restored from phone for ' + mac + (wiped ? ' (store wiped)' : ''))
     return getDexcomState()
   }
@@ -1519,6 +1770,25 @@ export function createDexcomClient(initialHooks) {
     }
   }
 
+  /**
+   * Dexcom check -> Keep-alive test. Does the ONE+ keep the link longer after
+   * 06 19 (keep alive, 25)? Sent once: disarmed first. The link is then held
+   * (lingerLink) until the sensor hangs up. Never breaks the reading.
+   */
+  async function keepAliveTest(gen, io) {
+    patchState({ keepTest: false })
+    try {
+      io.drain('3535')
+      io.write('3535', new Uint8Array([0x06, 0x19]))
+      keepTestGen = gen
+      const r = await io.expect('3535', null, 2000)
+      quiet('keep-alive test: reply ' + bytesToHex(r).slice(0, 40))
+    } catch (e) {
+      if (e && e.code === 'stopped') throw e
+      quiet('keep-alive test: ' + ((e && e.message) || e))
+    }
+  }
+
   async function session(gen, s) {
     const io = makeIo(gen)
     let state = getDexcomState()
@@ -1529,7 +1799,7 @@ export function createDexcomClient(initialHooks) {
     const newSerial = !!String(s.serial || '').trim() && !!String(state.serial || '').trim() && !sameText(state.serial, s.serial)
     if (newCode || newSerial) {
       if (state.keyHex) quiet('key dropped: ' + (newCode ? 'new code' : 'new serial'))
-      state = saveDexcomState({ code: String(s.code || ''), serial: String(s.serial || ''), slot: slot })
+      state = saveDexcomState({ code: String(s.code || ''), serial: String(s.serial || ''), slot: slot, keyDropWhy: newCode ? 'new code' : 'new serial' })
     } else if (Number(state.slot) !== slot) {
       // A key belongs to one slot. A mode change means pairing again.
       state = keyCleared('slot', { slot: slot })
@@ -1552,7 +1822,7 @@ export function createDexcomClient(initialHooks) {
     // No key, but the watch is bonded with a Dexcom sensor: the phone may
     // keep the key (an update or lost data wiped the watch's copy).
     // An empty store is asked too: an uninstall wipes it, not the OS bond.
-    if (!key && hooks.onAssist) {
+    if (!key && hooks.onAssist && !dropTry) {
       const restored = await restoreKey(s, slot)
       if (!alive(gen)) throw stopped()
       if (restored) {
@@ -1579,15 +1849,18 @@ export function createDexcomClient(initialHooks) {
     if (!alive(gen)) throw stopped()
     // Only a pairing runs the certificates and needs a signing nonce.
     if (!key) await ensureSignNonce(gen)
-    setAwake(false)
+    // A retry in the same broadcast stays awake: its scan is only seconds.
+    setAwake(!!dropTry)
     // A refused setup stays on screen under the scan text: the sensor was
     // found, the watch's Bluetooth refused it (22 Dec: "Scanning…" for 6 h).
     const scanText = 'Scanning ' + prefixFor(s) + '…' + (refusedNote ? '\n' + refusedNote : '')
     status(scanText)
     if (needPhone) pingWhileScanning(gen, scanText)
     probeMac = ''
-    const device = await scanOnce(gen, s)
-    const mac = formatMac(device && device.dev_addr)
+    const direct = !!(dropTry && key && dropMac && !scanNext && directMisses < DIRECT_MISS_LIMIT)
+    scanNext = false
+    const device = direct ? null : await scanOnce(gen, s)
+    const mac = direct ? dropMac : formatMac(device && device.dev_addr)
     // Its address is stored only once it accepts the code: an old sensor's
     // stored address would pass every later scan.
     if (device && device.retiredProbe) probeMac = String(mac).toLowerCase()
@@ -1595,9 +1868,18 @@ export function createDexcomClient(initialHooks) {
     // sensor at its own start and moved the phase from 62 s to 69 s. Only a
     // scan already running when the advert began dates it.
     const foundAt = Date.now()
-    if (loadAdvertPhase() < 0 || foundAt - scanStartedAt >= PHASE_FROM_SCAN_MS) rememberPhase(foundAt)
+    // A retry finds the sensor late in the same broadcast: it dates nothing.
+    if (!dropTry) dropFoundAt = foundAt
+    dropMac = mac
+    if (!dropTry && (loadAdvertPhase() < 0 || foundAt - scanStartedAt >= PHASE_FROM_SCAN_MS)) rememberPhase(foundAt)
     missStreak = 0
-    log('found ' + (deviceName(device) || mac))
+    foundMs = foundAt
+    foundWithKey = !!key
+    const rssi = device && (device.rssi != null ? device.rssi : device.RSSI)
+    if (!direct) {
+      quiet('found ' + (deviceName(device) || mac) + (rssi != null ? ' rssi=' + rssi : ''))
+      status('found ' + (deviceName(device) || mac))
+    }
     if (needPhone && Date.now() - lastPhoneOkAt > PHONE_FRESH_MS) {
       quiet('phone silent ' + Math.round((Date.now() - lastPhoneOkAt) / 1000) + 's, advert skipped')
       throw flowError('nophone', PHONE_NEEDED)
@@ -1606,57 +1888,78 @@ export function createDexcomClient(initialHooks) {
     if (needPhone) askPhone('DEX_PING', {}, ASSIST_PING_MS)
     setAwake(true)
     freeStaleLink(mac, 'connect')
-    await connectMac(gen, mac)
+    connecting = true
+    try {
+      await connectMac(gen, mac, direct ? DIRECT_CONNECT_MS : 0)
+      if (direct) {
+        directMisses = 0
+        quiet('direct connect +' + (Date.now() - foundAt) + 'ms')
+      }
+    } catch (e) {
+      if (direct && e && e.code === 'connect') {
+        directMisses++
+        e.directMiss = true
+        quiet('direct ' + e.message + ' ' + directMisses + '/' + DIRECT_MISS_LIMIT)
+      }
+      throw e
+    } finally {
+      // A newer session keeps its own flag.
+      if (gen === generation) connecting = false
+    }
     linkGen = gen
     linkedAt = Date.now()
     lastContact = linkedAt
     // The sensor now waits on every answer: maths at full speed.
     if (mathHook && getPause() === mathHook) setPause(mathHook, LINKED_SLICE_MS)
-    status('connected')
+    // Not "connected" yet: Zepp OS may still refuse the setup (23 Dec: the
+    // user read it as "connected, then lost").
+    status(SETTING_UP_TEXT)
     quiet('connected' + (connectId >= 0 ? ' id=' + connectId : ''))
+    // A drop before the setup starts is a weak link in a pairing too; it says
+    // nothing about an old bond.
+    if (!(await linkSettled(gen))) {
+      const e = flowError('link', 'link lost')
+      e.earlyDrop = true
+      e.noProfile = true
+      throw e
+    }
+    if (!alive(gen)) throw stopped()
     try {
       await prepareProfile(gen, false, mac, !key)
     } catch (e) {
       // The profile never prepared: free the stack before the next try.
       setupFailed = true
-      // A pairing, or a login with a key restored from the phone, refused
-      // on an address the watch is bonded with. Counted in the state: Zepp
-      // OS reopened the page between tries and a client count never got
-      // past 2 (Active 3 Premium, 20 Dec).
-      // A pairing refused on an address the bond file does not know is
-      // counted too: an uninstall wipes the file, but Zepp OS keeps the
-      // bond and refuses every setup (Active 3 Premium, 21 Dec: build
-      // false, no prepare, every 5 min). A clean first pairing builds.
-      const restored = !!getDexcomState().keyRestored
       const known = oldWatchBond(mac)
-      // On a Bip Max the same case builds, then the sensor hangs up at once.
-      const refusedNow = setupRefused || (!key && instantDrop)
-      const refusedNow0 = setupRefused || instantDrop
-      if (refusedNow && ((!key || restored) && known || (!key && !known)) && !(e && e.code === 'stopped')) {
+      // A pairing that builds, then the sensor hangs up at once (Bip Max,
+      // 21 Dec, after an uninstall): the watch may still encrypt with a bond
+      // the sensor no longer has. Counted in the state: Zepp OS reopened the
+      // page between tries and a client count never got past 2 (20 Dec).
+      if (!key && instantDrop && !setupRefused && !(e && e.code === 'stopped')) {
         const m = String(mac).toLowerCase()
-        const why = known ? 'old bond' : setupRefused ? 'unknown bond' : 'instant drop'
+        const why = known ? 'old bond' : 'instant drop'
         const st = getDexcomState()
         const fresh = st.refusedMac === m && Date.now() - (Number(st.refusedAt) || 0) < REFUSED_WINDOW_MS
         const n = (fresh ? Number(st.refusedN) || 0 : 0) + 1
-        patchState({ refusedMac: m, refusedN: n, refusedAt: Date.now() })
+        patchState({ refusedMac: m, refusedN: n, refusedAt: Date.now(), refusedWhy: 'drop' })
         quiet('setup refused ' + Math.min(n, SETUP_REFUSED_LIMIT) + '/' + SETUP_REFUSED_LIMIT + ' (' + why + ')')
         if (n >= SETUP_REFUSED_LIMIT) {
           if (!known) markBondedMac(m)
-          patchState({ bondStale: m, staleTry: '', bondOk: '' })
+          // Setup refused before the bond step: a replacement asked with
+          // Connect cannot even start.
+          patchState({ bondStale: m, staleTry: '', bondOk: '', ...(st.replaceMac === m ? { replaceMac: '', replaceTried: m } : {}) })
           quiet('old watch bond for ' + m + ': setup refused' + (known ? '' : ' (' + why + ')'))
           throw flowError('bondstale', 'Old Bluetooth bond')
         }
       }
-      // A stored key never gets as far as the login: Zepp OS refused the
-      // profile. Counted (it survives page restarts); from the limit on the
-      // user is told to restart the watch, which cleared it on 22 Dec.
-      if (key && !restored && refusedNow0 && !(e && e.code === 'stopped')) {
-        const m = String(mac).toLowerCase()
-        const st = getDexcomState()
-        const n = (st.keyRefusedMac === m ? Number(st.keyRefusedN) || 0 : 0) + 1
-        patchState({ keyRefusedMac: m, keyRefusedN: n })
-        quiet('setup refused with key ' + n)
+      // Zepp OS refused the profile, before any login or pairing. Counted for
+      // every sensor together (it survives page restarts); from the limit on
+      // the user is told to restart the watch, which clears it.
+      if (setupRefused && !(e && e.code === 'stopped')) {
+        const n = (Number(getDexcomState().keyRefusedN) || 0) + 1
+        patchState({ keyRefusedMac: String(mac).toLowerCase(), keyRefusedN: n })
+        quiet('setup refused ' + (key ? 'with key ' : 'in pairing ') + n)
         refusedNote = n >= KEY_REFUSED_LIMIT ? KEY_REFUSED_STUCK_TEXT : KEY_REFUSED_TEXT
+        if (n >= FULL_RESET_AT) fullReset = true
         if (n === KEY_REFUSED_LIMIT && hooks.onBleStuck) {
           try {
             hooks.onBleStuck()
@@ -1665,6 +1968,8 @@ export function createDexcomClient(initialHooks) {
         // The trace keeps the real error (link lost); the screen gets the note.
         if (e && typeof e === 'object') e.note = refusedNote
       }
+      // The sensor hung up before the setup began: cycle() tries again.
+      if (key && instantDrop && !setupRefused && e && e.code === 'link') e.earlyDrop = true
       throw e
     }
     if (state.mac !== mac && !probeMac) state = patchState({ mac: mac })
@@ -1704,13 +2009,31 @@ export function createDexcomClient(initialHooks) {
     let pairOnRefuse = false
     // A stored-key reconnect asked mstPair to encrypt the link.
     let pairAsked = false
+    // A proven bond tries 3534 before any mstPair.
+    let selfTry = false
     // 3534 switched on in this connection (readGlucose sets on).
     const control = { on: false }
     // This connection pairs (no stored key) and asked the OS to bond.
     const pairing = !key
     let pairingBondAsked = false
+    // Connect on a dropped bond: replace the watch's copy (flow.js popupFirst).
+    const replacing =
+      pairing &&
+      state.replaceMac === macLower &&
+      Date.now() - (Number(state.replaceAt) || 0) < REPLACE_WINDOW_MS &&
+      oldWatchBond(macLower)
+    // This pairing is the watch's own try for a key that is gone.
+    const autoBond = pairing ? bondFor(s) : null
     const ioBond = io.bond
     io.bond = () => {
+      if (pairing && !pairingBondAsked) {
+        // The one try is used up from here; a link lost earlier keeps it.
+        const used = {}
+        if (autoBond) used.autoPairMac = String(autoBond.mac).toLowerCase()
+        if (state.replaceMac) used.replaceMac = ''
+        if (replacing) used.replaceTried = macLower
+        if (Object.keys(used).length) state = patchState(used)
+      }
       pairingBondAsked = true
       return ioBond()
     }
@@ -1726,6 +2049,15 @@ export function createDexcomClient(initialHooks) {
           st = await challengeAuth(io, key, slot)
         } catch (e) {
           if (e && (e.code === 'key' || e.code === 'unbond')) {
+            // A key that has logged in is kept after one refusal: right
+            // after a link loss the sensor can refuse once, and dropping
+            // the key leaves the bond record without it (REBOND_TEXT).
+            const refusals = (Number(state.authRefusedN) || 0) + 1
+            if ((state.owned || state.bondOk) && refusals < AUTH_REFUSED_LIMIT) {
+              patchState({ authRefusedN: refusals })
+              quiet('auth refused ' + refusals + '/' + AUTH_REFUSED_LIMIT + ': key kept')
+              throw flowError('keykept', 'Sensor refused the login · trying again')
+            }
             // auth 0 or bond 3: the sensor no longer knows this key.
             keyCleared(e.code === 'key' ? 'auth 0' : 'bond 3')
             backupKey(null)
@@ -1734,8 +2066,20 @@ export function createDexcomClient(initialHooks) {
           throw e
         }
         accepted = true
-        if (st.bonded) {
-          if (!state.owned) markOwned()
+        if (Number(state.authRefusedN)) patchState({ authRefusedN: 0 })
+        if (st.bonded && !state.owned) markOwned()
+        if (bondProven && state.encSelf !== 'no') {
+          // 22 Dec: Libre 2+ keeps one link; the ONE+ hangs up after each
+          // window, so what can be kept is the encryption. The watch holds the
+          // bond (proven), and xDrip4iOS never pairs again: the OS encrypts
+          // when the protected 3534 is used. No mstPair in this session, even
+          // if 3534 stays off: on a poor link it only brings up a popup that
+          // freezes the app. ENC_SELF_FAIL_LIMIT such sessions in a row
+          // (encSelf 'no') bring mstPair-first back on this watch.
+          quiet('mstPair skipped (proven bond)')
+          selfTry = true
+          waitForBond = true
+        } else if (st.bonded) {
           // bond 1: try 3534 as is; if refused, mstPair once and retry.
           pairOnRefuse = true
         } else {
@@ -1744,7 +2088,7 @@ export function createDexcomClient(initialHooks) {
           // switch-on below is retried so that accepting it still counts.
           let ok = false
           try {
-            ok = ble.pair ? !!ble.pair() : false
+            ok = askPair()
           } catch (e) {}
           quiet('mstPair ' + ok + ' (reconnect' + (bondProven ? ', proven' : '') + ')')
           pairAsked = true
@@ -1752,7 +2096,10 @@ export function createDexcomClient(initialHooks) {
           // asking: no buzz and no "Accept" every 5 minutes (21 Dec).
           if (!bondProven) onAttention()
           waitForBond = true
-          await waitForPopup(gen, Date.now())
+          // A proven bond encrypts without a popup: the 3534 write waits for
+          // the link itself, so the 2 s here only ate into the sensor's short
+          // window (22 Dec: readings 9 min old after missed windows).
+          if (!bondProven) await waitForPopup(gen, Date.now())
         }
       } else {
         log('Pairing…')
@@ -1806,16 +2153,19 @@ export function createDexcomClient(initialHooks) {
             onAsk: onAsk,
             // Over an old bond the popup comes only after the sensor hung
             // up: no vibration and no "accept now" for it.
-            onAttention: overOldBond ? () => status('Pairing over the old Bluetooth bond…') : onAttention,
+            onAttention: overOldBond && !replacing ? () => status('Pairing over the old Bluetooth bond…') : onAttention,
             // The order of the only bond that worked (19:45): mstPair, then
             // 07. 07 first and mstPair after 07 00 killed the link 70 ms
             // later on a watch without any bond (11:22).
             bondFirst: true,
-            probe: probe
+            probe: probe,
+            replace: replacing
           }
         )
         reportDropped()
         if (paired && paired.kept) quiet('bond kept')
+        // Proven only by the next reconnect: at 20:26 one session worked.
+        if (replacing && paired && paired.bonded && !paired.kept) quiet('bond replaced (not proven yet)')
         if (paired && paired.bonded) rememberBond(s, mac, !!paired.kept)
         // The probe found the watch's bond dropped by the sensor: the
         // old-bond pause below (known address only).
@@ -1825,12 +2175,24 @@ export function createDexcomClient(initialHooks) {
         pairAsked = true
         if (!bondProven) onAttention()
       }
-      egv = await readGlucose(gen, io, waitForBond, pairOnRefuse ? askedOnRefuse : null, control)
+      egv = await readGlucose(
+        gen,
+        io,
+        waitForBond,
+        pairOnRefuse ? askedOnRefuse : null,
+        control,
+        selfTry ? { firstWaitMs: SELF_ENCRYPT_WAIT_MS, retryMs: SELF_RETRY_MS } : null
+      )
       // 3534 switches on only on an encrypted link: the bond exists.
       rememberBond(s, mac)
       if (key && pairAsked && !bondProven) {
-        patchState({ bondOk: macLower })
+        // A new proof: what this watch needs is learned again.
+        patchState({ bondOk: macLower, encSelf: '', encFails: 0 })
         quiet('bond proven for ' + macLower)
+      }
+      if (selfTry) {
+        quiet('3534 on without mstPair')
+        if (state.encSelf !== 'yes' || state.encFails) patchState({ encSelf: 'yes', encFails: 0 })
       }
     } catch (e) {
       // Writes the stack refused, also when the session failed.
@@ -1840,11 +2202,19 @@ export function createDexcomClient(initialHooks) {
       // says nothing about the bond and does not count against it.
       const stalled = lateDescs > 0
       if (stalled) quiet('ble queue stalled (late completions ' + lateDescs + ')')
+      if (selfTry && !control.on && !stalled && !(e && e.code === 'stopped')) {
+        const fails = (Number(state.encFails) || 0) + 1
+        const off = fails >= ENC_SELF_FAIL_LIMIT
+        patchState({ encFails: off ? 0 : fails, encSelf: off ? 'no' : state.encSelf || '' })
+        quiet('3534 stayed off without mstPair ' + fails + '/' + ENC_SELF_FAIL_LIMIT)
+        if (off) quiet('3534 needs mstPair on this watch: mstPair first again')
+      }
       // A pairing that asked the OS to bond and never got an encrypted link,
       // on an address the watch has an old bond for: that bond is why.
       if (pairing && pairingBondAsked && !control.on && !stalled && !(e && e.code === 'stopped') && oldWatchBond(mac)) {
         patchState({ bondStale: String(mac).toLowerCase(), staleTry: '', bondOk: '' })
         quiet('old watch bond for ' + String(mac).toLowerCase() + ': pairing could not bond')
+        if (replacing) quiet('bond replace failed')
         throw flowError('bondstale', 'Old Bluetooth bond')
       }
       // Only a stored key counts; a pairing that failed before ownership
@@ -1876,7 +2246,10 @@ export function createDexcomClient(initialHooks) {
 
     const reading = readingFromEgv(egv, now)
     const repeat = !!(reading && state.lastSequence && egv.sequence === Number(state.lastSequence))
+    // A reconnect with a stored key read glucose: the bond holds.
+    if (!pairing && state.replaceTried === macLower) quiet('replaced bond holds')
     patchState({
+      ...(pairing ? {} : { autoPairMac: '', replaceTried: '' }),
       noData: 0,
       staleTry: '',
       activationMs: now - egv.txTime * 1000,
@@ -1894,8 +2267,11 @@ export function createDexcomClient(initialHooks) {
     // age: seconds since the sensor measured it. 22 Dec: the watch showed
     // the Dexcom app's values later; an age near 300 s means the watch's
     // advert comes before the sensor's new reading.
-    quiet('glucose ' + reading.mgdl + ' seq ' + egv.sequence + ' age ' + egv.age + 's' + (repeat ? ' repeat' : ''))
+    quiet(
+      'glucose ' + reading.mgdl + ' seq ' + egv.sequence + ' age ' + egv.age + 's +' + Math.round((now - foundAt) / 1000) + 's' + (repeat ? ' repeat' : '')
+    )
     if (egv.age > EGV_OLD_S) quiet('egv old ' + egv.age + 's: advert before the new reading')
+    if (!pairing && getDexcomState().keepTest) await keepAliveTest(gen, io)
     return ''
   }
 
@@ -1989,6 +2365,11 @@ export function createDexcomClient(initialHooks) {
       schedule(QUICK_RETRY_MS, 'Pairing again')
       return
     }
+    if (code === 'keykept') {
+      // Try the same key at the next broadcast.
+      schedule(loadAdvertPhase() >= 0 ? nextAdvertDelay() : QUICK_RETRY_MS, msg)
+      return
+    }
     if (code === 'nophone') {
       // Nothing failed on the sensor side: wait for the phone.
       schedule(PHONE_RETRY_MS, PHONE_NEEDED)
@@ -1997,7 +2378,9 @@ export function createDexcomClient(initialHooks) {
     if (code === 'noadvert') {
       missStreak++
       if (loadAdvertPhase() >= 0) {
-        if (missStreak >= PHASE_MISS_LIMIT) {
+        // Without a key the phase may be another sensor's (23 Dec: DX02ea's
+        // time hid DX02b2 for 15 minutes): search a full period next.
+        if (missStreak >= PHASE_MISS_LIMIT || !getDexcomState().keyHex) {
           saveAdvertPhase(-1)
           schedule(QUICK_RETRY_MS, 'Sensor not seen')
           return
@@ -2015,17 +2398,40 @@ export function createDexcomClient(initialHooks) {
       // Once per streak: the page shows its Bluetooth-stuck notice.
       if (scanFailStreak === SCAN_FAIL_LIMIT && hooks.onBleStuck) hooks.onBleStuck()
     }
-    schedule(failStreak <= 1 ? QUICK_RETRY_MS : nextAdvertDelay(), note)
+    // Once the sensor was found, its broadcast is over by the time a 15 s
+    // retry scans (18:58: 2.5 minutes for nothing). Wait for the next one.
+    const over = foundMs && foundWithKey && loadAdvertPhase() >= 0
+    schedule(failStreak <= 1 && !over ? QUICK_RETRY_MS : nextAdvertDelay(), note)
   }
 
-  async function cycle() {
+  /** Early drops used up this broadcast: wait for the next one. */
+  function dropMissed() {
+    const n = (Number(getDexcomState().keyDropN) || 0) + 1
+    patchState({ keyDropN: n })
+    quiet('early drop: broadcast missed (' + n + ' in a row)')
+    refusedNote = n >= DROP_HINT_LIMIT ? DROP_HINT_TEXT : DROP_TEXT
+    if (hooks.onDisconnected) hooks.onDisconnected()
+    // A 15 s retry comes after the broadcast: it only scanned for nothing.
+    schedule(loadAdvertPhase() >= 0 ? nextAdvertDelay() : QUICK_RETRY_MS, refusedNote)
+  }
+
+  /** retry: 1… when an early drop is tried again in the same broadcast. */
+  async function cycle(retry) {
     if (!wanted || busy || stopping) return
+    // The radio goes to the next session.
+    endLinger('released')
+    dropTry = Number(retry) || 0
+    if (!dropTry) scanNext = false
     const s = getSensor()
     if (!isDexcomSensor(s)) {
       status('Not a Dexcom sensor')
       return
     }
-    if (pauseNow(s)) return
+    keyFromBondRecord(s)
+    if (pauseNow(s)) {
+      if (onlyRebond(s)) rebondPhoneTry(s)
+      return
+    }
     paused = false
     pauseLogged = ''
     cancelSchedule()
@@ -2040,6 +2446,8 @@ export function createDexcomClient(initialHooks) {
     setupFailed = false
     setupRefused = false
     instantDrop = false
+    foundMs = 0
+    foundWithKey = false
     try {
       note = await session(gen, s)
     } catch (e) {
@@ -2049,14 +2457,47 @@ export function createDexcomClient(initialHooks) {
     if (getPause() === hook) setPause(null)
     // A newer session, park() or stop() already tore this one down.
     if (gen !== generation) return
-    teardown()
+    if (!err && linkGen === gen && droppedGen !== gen) lingerLink(gen)
+    else teardown()
     busy = false
     if (setupFailed) {
       setupFailed = false
       nativeReset('setup-failed', { freeAll: true })
     }
+    if (fullReset) {
+      fullReset = false
+      // Drops every native callback too (mstOffAllCb); the new object
+      // registers its own.
+      try {
+        if (ble.abortConnect) ble.abortConnect()
+      } catch (e) {}
+      rebuildBle('build false')
+    }
     if (!wanted || stopping) return
     if (err) {
+      const early = !!err.earlyDrop
+      const inTime = Date.now() - dropFoundAt < DROP_RETRY_WINDOW_MS
+      if (err.directMiss) {
+        // Give the pending connect up, then scan for the same retry.
+        nativeReset('direct-miss', { freeAll: true })
+        if (inTime) {
+          scanNext = true
+          cycle(dropTry)
+          return
+        }
+      }
+      if (early && dropTry < DROP_RETRY_LIMIT && inTime) {
+        quiet('early drop +' + (droppedAt - linkedAt) + 'ms' + (err.noProfile ? ' (no profile)' : '') + ', retry ' + (dropTry + 1) + '/' + DROP_RETRY_LIMIT)
+        // At once, not on a timer: those run late with the screen off.
+        cycle(dropTry + 1)
+        return
+      }
+      // A retry that found nothing, or could not connect, missed it as well.
+      if (early || (dropTry && (err.code === 'noadvert' || err.code === 'connect'))) {
+        if (!early) quiet('early drop: retry ' + dropTry + ' ' + err.message)
+        dropMissed()
+        return
+      }
       onFailure(err, s)
       return
     }
@@ -2069,9 +2510,39 @@ export function createDexcomClient(initialHooks) {
     schedule(wait, note)
   }
 
+  /**
+   * Keep the link after a reading until the sensor hangs up (LINGER_MS at
+   * most), or the next cycle, a stop or an abort needs the radio.
+   */
+  function lingerLink(gen) {
+    const ms = keepTestGen === gen ? KEEP_TEST_MS : hooks.lingerMs != null ? Number(hooks.lingerMs) : LINGER_MS
+    if (!(ms > 0)) {
+      teardown()
+      return
+    }
+    lingerGen = gen
+    lingerAt = Date.now()
+    setAwake(false)
+    lingerTimer = later(ms, () => endLinger('released'))
+  }
+
+  function endLinger(why) {
+    if (!lingerGen) return
+    const held = linkGen === lingerGen
+    const test = keepTestGen === lingerGen
+    lingerGen = 0
+    cancelLater(lingerTimer)
+    lingerTimer = null
+    quiet((test ? 'keep-alive test: ' : '') + 'link ' + why + ' +' + Math.round((Date.now() - lingerAt) / 1000) + 's')
+    keepTestGen = 0
+    if (held) teardown()
+  }
+
   /** Cancel the running session, if any, and free the radio. */
   function abort() {
+    endLinger('stopped')
     generation++
+    connecting = false
     // The hook is global to p256; never leave a dead session's in place.
     if (mathHook && getPause() === mathHook) setPause(null)
     mathHook = null
@@ -2091,6 +2562,7 @@ export function createDexcomClient(initialHooks) {
       stopping = false
       wanted = true
       setSessionWanted(true)
+      repairRefusedBondMark()
       armMinute()
       log('Requesting Bluetooth…')
       // Once per run, before the first build: free what a closed page left
@@ -2240,6 +2712,18 @@ export function createDexcomClient(initialHooks) {
           return 'late'
         }
         popupShownAt = now
+        // Between found and the end of the session the page has no reason to
+        // pause by itself: likely a system pairing popup, which freezes it
+        // (18:42, 19:02 while connecting, 19:18 after mstPair). The service
+        // tells the user only if the page then stays dead.
+        const linked = busy && linkGen === generation
+        if (linked || connecting) {
+          const asked = linked && pairedAt >= linkedAt
+          quiet(
+            'ui paused while ' + (linked ? 'linked' : 'connecting') + ' (' + (asked ? 'mstPair' : 'found') + ' +' + (now - (asked ? pairedAt : foundMs)) + 'ms)'
+          )
+          return 'popup'
+        }
       } else {
         popupOpen = false
       }

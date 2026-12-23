@@ -5,8 +5,9 @@
  * Preferred path (phone app 1.12+): the phone cycles the JSON through its scan
  * response as advert-carousel frames, and the watch reads them while scanning,
  * with no connection. Some watches (Active 3 Premium) connect to their own Zepp
- * phone but never finish GATT discovery, so the connect path below stays only
- * for phone apps that send no carousel.
+ * phone but never finish GATT discovery (build false: a leftover that blocks
+ * every setup until a restart), so the connect path below stays only for phone
+ * apps that send no carousel, and for a carousel that stalls.
  *
  * Only run this while the sensor client is parked: ble-master keeps its
  * callbacks in statics and the watch has one GATT client at a time.
@@ -56,6 +57,14 @@ const PULSE_MS = 700
 const MAX_PULSES = 80
 const CAROUSEL_GATT_AFTER_MS = 3000
 const CAROUSEL_TICK_MS = 250
+/**
+ * Build only on a link that holds: 23 Dec (Active 3 Premium) the phone link was
+ * gone after 102 and 205 ms. A profile built on such a link can stay in Zepp OS
+ * and block every later setup, the sensor's too, until a watch restart.
+ */
+const LINK_SETTLE_MS = 300
+/** build false: a prepare can still come within about 1 s; after this, adverts again. */
+const BUILD_FALSE_WAIT_MS = 1500
 /** Linked but mstOnPrepare never fired: give up instead of waiting for TOTAL_MS. */
 const PREPARE_MS = 12000
 /** Stored scan seen: wait this long for a different (newer) scan before "up to date". */
@@ -133,6 +142,18 @@ export function pullScanOverBle(options) {
       return t
     }
 
+    /** A profile that never prepared: free it while the link may still be up. */
+    const freeProfile = () => {
+      if (!ready) {
+        try {
+          if (ble.destroyTracked && ble.destroyTracked()) log('instance freed')
+        } catch (e) {}
+      }
+      try {
+        if (ble.destroyProfile) ble.destroyProfile()
+      } catch (e) {}
+    }
+
     const cleanup = () => {
       timers.forEach((t) => clearTimeout(t))
       if (!ble) return
@@ -140,9 +161,7 @@ export function pullScanOverBle(options) {
         ble.stopScan()
       } catch (e) {}
       if (!linked) return
-      try {
-        if (ble.destroyProfile) ble.destroyProfile()
-      } catch (e) {}
+      freeProfile()
       try {
         if (ble.disconnect) ble.disconnect()
       } catch (e) {}
@@ -267,8 +286,9 @@ export function pullScanOverBle(options) {
         if (carAsm) backToCarousel('no prepare')
         else finish({ error: 'transfer', detail: 'no prepare' })
       })
+      let prepareSeen = false
       ble.startListener(profile, (response) => {
-        if (done) return
+        if (done || gen !== gattGen) return
         if (response && response.success) {
           onPrepared()
           return
@@ -277,6 +297,13 @@ export function pullScanOverBle(options) {
         // mstBuildProfile often reports false and prepare still succeeds.
         if (code === 'PREPARE_SEEN' || code === 'BUILD_FALSE' || code === 'BUILD_OK') {
           log('build ' + code + (code === 'PREPARE_SEEN' ? ' ' + (response.message || '') : ''))
+          if (code === 'PREPARE_SEEN') prepareSeen = true
+          if (code === 'BUILD_OK' && ble.trackInstance) ble.trackInstance(profile.profile, profile.id)
+          if (code === 'BUILD_FALSE') {
+            after(BUILD_FALSE_WAIT_MS, () => {
+              if (!ready && !prepareSeen && gen === gattGen && carAsm) backToCarousel('build false')
+            })
+          }
           return
         }
         if (code || (response && response.message)) {
@@ -293,6 +320,7 @@ export function pullScanOverBle(options) {
       log('connect ' + mac)
       status('Connecting to phone…')
       const gen = gattGen
+      let settled = false
       let started
       try {
         // Keep the scan running until the ACL is up (see sensor-client connectMac).
@@ -309,7 +337,18 @@ export function pullScanOverBle(options) {
             try {
               ble.stopScan()
             } catch (e) {}
-            buildProfile()
+            after(LINK_SETTLE_MS, () => {
+              if (gen !== gattGen || !linked) return
+              settled = true
+              buildProfile()
+            })
+            return
+          }
+          // Before the setup a drop is real: nothing was built, nothing to free.
+          if (linked && !settled && !(result && result.status === 'in progress')) {
+            linked = false
+            if (carAsm) backToCarousel('early drop')
+            else finish({ error: 'connect', detail: 'early drop' })
             return
           }
           // Zepp re-fires the connect callback as "disconnected" during prepare.
@@ -448,9 +487,7 @@ export function pullScanOverBle(options) {
     const backToCarousel = (why) => {
       log('gatt ' + why + ', back to carousel')
       gattGen++
-      try {
-        if (ble.destroyProfile) ble.destroyProfile()
-      } catch (e) {}
+      freeProfile()
       try {
         if (ble.disconnect) ble.disconnect()
       } catch (e) {}

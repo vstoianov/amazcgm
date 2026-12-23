@@ -12,6 +12,7 @@ import {
   resetPageBrightTime
 } from '@zos/display'
 import { Battery } from '@zos/sensor'
+import { getSystemInfo } from '@zos/settings'
 import { BasePage } from '@zeppos/zml/base-page'
 import {
   GEAR_IMG,
@@ -152,6 +153,7 @@ import {
   saveUnlockRejectedAt,
   saveBleStuckAt,
   getAlarms,
+  stepAlarmDurationSec,
   setAlarms,
   getGlucoseUnit,
   setGlucoseUnit,
@@ -198,6 +200,7 @@ import {
 import { every, cancelEvery } from '../shared/defer'
 import { dexcomFormOf, parseScanJson, scanFingerprint, scanFingerprintFromText } from '../shared/sensor-config'
 import { flushTrace, readTraceTail, resetTraceSession, trace } from '../shared/trace'
+import { APP_CODE, APP_VERSION } from '../shared/version'
 import { pullScanOverBle } from '../shared/phone-link'
 import { crc32, utf8Bytes } from '../shared/crypto'
 import {
@@ -231,6 +234,16 @@ import {
 } from './face.layout.js'
 
 /** Glucose in the user's unit ("5.6" or "101"). */
+/** Which build and firmware a log comes from. */
+function traceVersions() {
+  let sys = ''
+  try {
+    const i = getSystemInfo() || {}
+    sys = ' fw=' + (i.firmwareVersion || '?') + ' os=' + (i.osVersion || '?') + ' api=' + (i.minAPI || '?')
+  } catch (e) {}
+  trace('app ' + APP_VERSION + ' (' + APP_CODE + ')' + sys)
+}
+
 function fmtGlu(mmol) {
   return fmtGlucose(mmol, getGlucoseUnit())
 }
@@ -705,6 +718,7 @@ Page(
           (fresh ? 'launch fresh' : 'launch relaunch') +
             (fromSvc ? ' svc' : fromSelf ? ' self' : fromDex ? ' dex' : '')
         )
+        if (fresh) traceVersions()
         if (fresh) {
           const now = Date.now()
           const uiAt = this.bootUiAt || 0
@@ -1188,10 +1202,10 @@ Page(
       this.uiPaused = true
       let late = false
       try {
-        if (this.pageClient && this.pageClient.uiPaused) late = this.pageClient.uiPaused(true) === 'late'
+        if (this.pageClient && this.pageClient.uiPaused) late = !!this.pageClient.uiPaused(true)
       } catch (e) {}
-      // A "pair?" popup after the sensor hung up freezes this page until it
-      // is closed; the service then asks the user to close it.
+      // A pairing popup (after the sensor hung up, or while connecting or
+      // linked) freezes this page until it is closed; the service then asks the user to close it.
       if (late) {
         try {
           markPopupPause(true)
@@ -1916,7 +1930,7 @@ Page(
       setUserStopped(false)
       // Connect is an explicit retry: lift a rejected-code / rejected-key pause,
       // and allow pairing again when the bonded key is gone (rebond).
-      clearDexcomPauses()
+      clearDexcomPauses(true)
       releaseWatchBond()
       const old = this.pageClient || getHeldClient()
       this.pageClient = null
@@ -1979,8 +1993,11 @@ Page(
       make(widget.BUTTON, {
         ...ALARM_TEST_BTN,
         click_func: () => {
-          showToast({ text: 'Playing test sound' })
-          playTestAlert(2)
+          // The longer of the two alarm durations, so the user hears their setting.
+          const a = getAlarms()
+          const sec = Math.max(Number(a.low.duration) || 0, Number(a.high.duration) || 0) || 2
+          showToast({ text: 'Playing test sound ' + sec + 's' })
+          playTestAlert(sec)
         }
       })
       make(widget.BUTTON, {
@@ -2088,7 +2105,7 @@ Page(
     stepAlarmDuration(key, delta) {
       const cur = getAlarms()[key]
       const next = {}
-      next[key] = { duration: Number(cur.duration) + Number(delta) }
+      next[key] = { duration: stepAlarmDurationSec(cur.duration, delta) }
       const a = setAlarms(next)[key]
       if (a.duration === cur.duration) showToast({ text: 'Limit reached' })
       try {

@@ -121,9 +121,20 @@ export class BLEMaster {
   connect(mac, cb) {
     this.calls.push('connect')
     this.connectCb = cb
+    // A connect that never answers (a list of misses is used up one by one).
+    if (this.connectMiss > 0) {
+      this.connectMiss--
+      this.lateConnect = () => cb({ connected: true, status: 'connected', connect_id: 0 })
+      return true
+    }
     setTimeout(() => {
       this.connected = true
       cb({ connected: true, status: 'connected' })
+      // Never established: the link drops at once, before any profile.
+      if (this.earlyDrops > 0) {
+        this.earlyDrops--
+        setTimeout(() => this.dropLink(), 0)
+      }
     }, 1)
     return true
   }
@@ -177,7 +188,22 @@ export class BLEMaster {
       this.buildFalse = 0
     }
   }
+  trackInstance(name, id) {
+    this.calls.push('track ' + name + ' ' + id)
+    this.tracked = this.noInstance ? null : 777
+    return this.tracked
+  }
+  destroyTracked() {
+    const had = this.tracked != null
+    this.tracked = null
+    if (had) this.calls.push('destroyTracked')
+    return had
+  }
+  abortConnect() {
+    this.calls.push('abortConnect')
+  }
   startListener(profile, cb) {
+    this.calls.push('build ' + (profile && profile.profile))
     this.calls.push('profile pair ' + !!(profile && profile.pair))
     // An orphaned profile holds the slot: the build fails and no prepare comes.
     if (this.buildFalse > 0) {
@@ -186,6 +212,7 @@ export class BLEMaster {
       cb({ success: false, code: 'BUILD_FALSE' })
       return
     }
+    cb({ success: false, code: 'BUILD_OK' })
     // A test can make the profile never finish (e.g. drop the link instead).
     if (this.profileHook) {
       this.profileHook()

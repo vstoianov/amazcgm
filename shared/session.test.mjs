@@ -36,6 +36,9 @@ check('popup pause cleared on resume', session.loadLiveState().popupAt === 0)
 session.markPopupPause(true)
 session.markAppOpen()
 check('popup pause cleared on open', session.loadLiveState().popupAt === 0)
+session.markPopupPause(true)
+session.markPageClosed()
+check('popup pause cleared when the page closes', session.loadLiveState().popupAt === 0)
 
 session.saveAdvertPhase(299999)
 check('the last millisecond of a 5-minute period is kept', session.loadAdvertPhase() === 299999)
@@ -107,5 +110,93 @@ check('relaunch time cleared', session.loadDexRelaunchAt() === 0)
 session.saveSvcSignalAt(123456)
 session.saveSvcAliveAt()
 check('signal time survives the alive write', session.loadSvcSignalAt() === 123456 && session.loadSvcAliveAt() > 0)
+
+// User report: a 15 s alarm could not be set (the range stopped at 10 s).
+check('alarm duration 15 s is kept', session.setAlarms({ low: { duration: 15 } }).low.duration === 15)
+check('alarm duration over 30 s is clamped', session.setAlarms({ low: { duration: 45 } }).low.duration === 30)
+check('alarm duration 0 is clamped to 1', session.setAlarms({ high: { duration: 0 } }).high.duration === 1)
+check('clamp rounds', session.clampAlarmDuration(7.4) === 7)
+const ups = []
+for (let d = 1; d < 30; d = session.stepAlarmDurationSec(d, 1)) ups.push(d)
+check('stepper up: 1 s steps to 10, then 5 s', ups.join(',') === '1,2,3,4,5,6,7,8,9,10,15,20,25')
+check('stepper stops at 30', session.stepAlarmDurationSec(30, 1) === 30)
+const downs = []
+for (let d = 30; d > 1; d = session.stepAlarmDurationSec(d, -1)) downs.push(d)
+check('stepper down mirrors up', downs.join(',') === '30,25,20,15,10,9,8,7,6,5,4,3,2')
+check('stepper stops at 1', session.stepAlarmDurationSec(1, -1) === 1)
+check('an old 12 s value steps to 15 and 10', session.stepAlarmDurationSec(12, 1) === 15 && session.stepAlarmDurationSec(12, -1) === 10)
+
+// Bip Max, 22 Dec: a page killed while writing the Dexcom state left a cut
+// short file; it read as empty and the key was lost while the bond record
+// kept it. The copy written after it keeps the state.
+{
+  const { files } = await import('./dexcom/test-mocks/zos.mjs')
+  session.saveDexcomState({ code: '1234', keyHex: 'ab'.repeat(16), slot: 3, mac: 'aa:bb:cc:dd:ee:ff' })
+  check('dexcom state written with its copy', files.has('dexcomState.json') && files.has('dexcomState.bak'))
+  files.set('dexcomState.json', '{"code":"1234","keyHex":"abab')
+  check('cut-short state file: read from the copy', session.getDexcomState().keyHex === 'ab'.repeat(16) && session.getDexcomState().slot === 3)
+  files.set('dexcomState.json', '')
+  check('empty state file: read from the copy', session.getDexcomState().keyHex === 'ab'.repeat(16))
+  files.set('dexcomState.json', '{"code":"1234","keyHex":"' + 'cd'.repeat(16) + '"}')
+  check('a good file wins over the copy', session.getDexcomState().keyHex === 'cd'.repeat(16))
+  session.clearDexcomState()
+  check('clear empties both', !session.getDexcomState().keyHex && files.get('dexcomState.bak').indexOf('"keyHex":""') >= 0)
+}
+
+// Only Connect asks to replace a dropped bond; a Sync must not bring up a popup.
+{
+  const dropped = { code: '1234', mac: 'AA:BB:CC:DD:EE:FF', bondStale: 'aa:bb:cc:dd:ee:ff' }
+  session.saveDexcomState(dropped)
+  session.clearDexcomPauses()
+  check('Sync does not ask for a replacement', !session.getDexcomState().replaceMac && !session.getDexcomState().bondStale)
+  session.saveDexcomState(dropped)
+  session.clearDexcomPauses(true)
+  check('Connect on a stale bond asks for it', session.getDexcomState().replaceMac === 'aa:bb:cc:dd:ee:ff' && session.getDexcomState().replaceAt > 0)
+  session.saveDexcomState({ ...dropped, bondStale: '', bondLost: '1234:3', keyHex: 'ab'.repeat(16) })
+  session.clearDexcomPauses(true)
+  check('Connect on a lost bond asks for it', session.getDexcomState().replaceMac === 'aa:bb:cc:dd:ee:ff' && !session.getDexcomState().keyHex)
+  session.saveDexcomState({ code: '1234', mac: 'AA:BB:CC:DD:EE:FF' })
+  session.clearDexcomPauses(true)
+  check('Connect without a dropped bond does not', !session.getDexcomState().replaceMac)
+  session.clearDexcomState()
+}
+
+// The service sees the rebond pause (no relaunch only to stop again).
+{
+  const dex = { sensorType: 769, code: '1234', serial: '' }
+  session.saveWatchBond({ mac: 'aa:bb:cc:dd:ee:ff', serial: '', code: '1234', keyHex: 'ef'.repeat(16), slot: 3, at: 1 })
+  session.saveDexcomState({ code: '1234', keyHex: '', keyDropWhy: 'auth 0' })
+  check('own pairing try left: no pause, the service may reopen the page', session.dexcomPauseOf(dex) === '')
+  check('Primary after a refusal: no own try, rebond pause', session.dexcomPauseOf({ ...dex, mode: 'primary' }) === 'rebond')
+  session.saveDexcomState({ code: '1234', keyHex: '', keyDropWhy: 'auth 0', autoPairMac: 'aa:bb:cc:dd:ee:ff' })
+  check('own try used: rebond pause seen by the service', session.dexcomPauseOf(dex) === 'rebond')
+  session.saveDexcomState({ code: '1234', keyHex: '' })
+  check('a key lost without a reason is not a pause', session.dexcomPauseOf(dex) === '')
+  session.saveDexcomState({ code: '1234', keyHex: 'ef'.repeat(16), keyDropWhy: 'auth 0' })
+  check('key matches the bond: no pause', session.dexcomPauseOf(dex) === '')
+  session.saveDexcomState({ code: '1234', keyHex: '', keyDropWhy: 'auth 0' })
+  check('bond of another code: no pause', session.dexcomPauseOf({ ...dex, code: '5678' }) === '')
+  session.clearWatchBond()
+  session.clearDexcomState()
+}
+
+// 23 Dec (Active 3 Premium): a refused setup was saved as an old bond.
+{
+  const M = '1c:c0:89:92:fb:bd'
+  const refused = { ...session.getDexcomState(), refusedMac: M, refusedN: 3, refusedWhy: '', bondStale: M }
+  session.clearWatchBond()
+  session.markBondedMac('aa:aa:aa:aa:aa:01')
+  session.markBondedMac(M)
+  session.saveDexcomState(refused)
+  check('wrong bond mark removed', session.repairRefusedBondMark() && !session.getBondedMacs().includes(M) && session.getBondedMacs().includes('aa:aa:aa:aa:aa:01'))
+  check('its pause is gone', !session.getDexcomState().bondStale && !session.getDexcomState().refusedN)
+  check('removed once', !session.repairRefusedBondMark())
+  session.markBondedMac(M)
+  session.saveDexcomState({ ...refused, refusedWhy: 'drop' })
+  check('a mark from instant drops is kept', !session.repairRefusedBondMark() && session.getBondedMacs().includes(M))
+  session.saveWatchBond({ mac: M, keyHex: '11'.repeat(16), at: 1 })
+  session.saveDexcomState(refused)
+  check('an address with a bond record is kept', !session.repairRefusedBondMark() && session.getBondedMacs().includes(M))
+}
 
 console.log(n + ' session checks passed')

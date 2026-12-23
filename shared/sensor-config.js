@@ -105,6 +105,20 @@ export function dexcomPauseIn(state, sensor) {
   return ''
 }
 
+/**
+ * The bond record is kept but its key is gone: may the watch pair again by
+ * itself? Once per bond (autoPairMac, cleared when a later reconnect reads
+ * glucose). Pairing over a bond both sides share keeps it: no 07 is sent
+ * there. Not in Primary after the sensor refused the key: the Dexcom app may
+ * have paired again, and pairing back would take its slot.
+ */
+export function autoPairAllowed(state, bond, sensor) {
+  const mac = String((bond && bond.mac) || '').trim().toLowerCase()
+  if (!state || !mac || String(state.autoPairMac || '') === mac) return false
+  const refused = state.keyDropWhy === 'auth 0' || state.keyDropWhy === 'bond 3'
+  return !(refused && dexcomMode(sensor) === DEXCOM_MODE.PRIMARY)
+}
+
 /** How often a fresh reading is expected. Libre streams every minute; ONE+/G7 every 5. */
 export function readingIntervalMs(sensor) {
   return isDexcomSensor(sensor) ? 5 * 60 * 1000 : 60 * 1000

@@ -7,7 +7,8 @@ import {
   isDexcomSensor,
   sensorLabel,
   sensorIdentity,
-  dexcomPauseIn
+  dexcomPauseIn,
+  autoPairAllowed
 } from './sensor-config'
 import { addKnot, applyCalAt, normalizeKnots } from './cal-fit'
 import {
@@ -27,6 +28,9 @@ import { trace } from './trace'
 import {
   HYPO_MMOL,
   HYPER_MMOL,
+  ALARM_DURATION_MAX_S,
+  clampAlarmDuration,
+  stepAlarmDurationSec,
   getAlarms,
   setAlarms,
   getChartWindow,
@@ -38,6 +42,9 @@ import {
 export {
   HYPO_MMOL,
   HYPER_MMOL,
+  ALARM_DURATION_MAX_S,
+  clampAlarmDuration,
+  stepAlarmDurationSec,
   getAlarms,
   setAlarms,
   getChartWindow,
@@ -50,6 +57,7 @@ const store = new LocalStorage()
 const COUNT_FILE = 'libreUnlockCount.txt'
 const SCAN_FILE = 'libreScan.json'
 const DEXCOM_FILE = 'dexcomState.json'
+const DEXCOM_FILE_COPY = 'dexcomState.bak'
 // The watch's Bluetooth bond with the sensor (see getWatchBond).
 const DEXCOM_BOND_FILE = 'dexcomBond.json'
 const LIVE_FILE = 'libreLive.json'
@@ -679,7 +687,10 @@ export function markAppClosed() {
 }
 
 export function markPageClosed() {
-  ensureLiveState().pageClosedAt = Date.now()
+  const s = ensureLiveState()
+  s.pageClosedAt = Date.now()
+  // The page is gone, not frozen by a popup.
+  s.popupAt = 0
   writeLiveFile()
 }
 
@@ -1194,9 +1205,24 @@ function emptyDexcomState() {
     // MAC whose stored-key reconnect has switched 3534 on after mstPair: the
     // OS encrypts silently there, so later reconnects do not buzz.
     bondOk: '',
-    // Stored-key setups in a row Zepp OS refused (build false), and for which MAC.
+    // Setups in a row Zepp OS refused (build false), pairing or stored key, on
+    // any address; keyRefusedMac is the last one.
     keyRefusedN: 0,
     keyRefusedMac: '',
+    // Pairings in a row the sensor dropped right after the build (an old bond?).
+    refusedN: 0,
+    refusedMac: '',
+    refusedAt: 0,
+    refusedWhy: '',
+    // Broadcasts in a row missed because the sensor dropped the link at once
+    // (early drop, DROP_HINT_LIMIT in dexcom-client.js).
+    keyDropN: 0,
+    // Dexcom check -> Keep-alive test: run once after the next reading.
+    keepTest: false,
+    // Proven bond: Zepp OS encrypted 3534 without mstPair ('yes'), or needed
+    // it on ENC_SELF_FAIL_LIMIT reconnects in a row ('no'); encFails counts them.
+    encSelf: '',
+    encFails: 0,
     // Finished prepareKeys() stages (hex), kept across page restarts.
     pendingKeys: null,
     // Prepared ECDSA nonce { r, kInv } (hex) for the certificate step; used once.
@@ -1206,7 +1232,22 @@ function emptyDexcomState() {
     // Build generation of the key (dexcom-client.js PAIR_GEN); older keys are dropped once.
     pairGen: 0,
     // Accepted logins in a row without glucose.
-    noData: 0
+    noData: 0,
+    // Why the key was dropped on purpose ('auth 0', 'new code', …); '' when it
+    // was never set or was lost with the file, so the bond record's key may
+    // be used again (keyFromBondRecord in dexcom-client.js).
+    keyDropWhy: '',
+    // auth 0 / bond 3 in a row for a key that has logged in (AUTH_REFUSED_LIMIT).
+    authRefusedN: 0,
+    // Bond address the watch has paired again for by itself (once, see
+    // autoPairAllowed); cleared when a later reconnect reads glucose.
+    autoPairMac: '',
+    // Connect on a dropped bond: the next pairing (soon after replaceAt)
+    // tries to replace the watch's bond through the "pair?" popup.
+    replaceMac: '',
+    replaceAt: 0,
+    // Address of the last replacement try, until a reconnect reads glucose.
+    replaceTried: ''
   }
 }
 
@@ -1214,12 +1255,25 @@ function emptyDexcomState() {
  * Why the Dexcom client is paused for this sensor until Connect or Sync, or
  * ''. Shared by the client and the background service, which must not
  * reopen the page for a paused sensor (20 Dec: every 5-20 minutes, each
- * time only to stop again). The rebond pause needs the bond record and
- * stays in the client.
+ * time only to stop again). 'rebond': the bond record for this sensor is
+ * kept but its key was dropped on purpose (keyDropWhy), the client's
+ * REBOND_TEXT pause. A key lost without a reason is not a pause: the client
+ * takes it back from the bond record. Nor is it one while the watch may still
+ * pair again by itself (autoPairAllowed).
  */
 export function dexcomPauseOf(sensor) {
   try {
-    return dexcomPauseIn(getDexcomState(), sensor)
+    const st = getDexcomState()
+    const why = dexcomPauseIn(st, sensor)
+    if (why || !isDexcomSensor(sensor) || !st.keyDropWhy) return why
+    const bond = getWatchBond()
+    if (!bond || (st.keyHex && st.keyHex === bond.keyHex)) return ''
+    const same = (a, b) => String(a || '').trim().toLowerCase() === String(b || '').trim().toLowerCase()
+    const serial = String(sensor.serial || '').trim() ? sensor.serial : st.serial
+    if (String(bond.serial || '').trim() && !same(bond.serial, serial)) return ''
+    if (String(bond.code || '') !== '' && !same(bond.code, sensor.code)) return ''
+    // The page pairs again by itself once: the service may reopen it.
+    return autoPairAllowed(st, bond, sensor) ? '' : 'rebond'
   } catch (e) {
     return ''
   }
@@ -1230,10 +1284,16 @@ export function dexcomPauseOf(sensor) {
  * mode, refused slot, lost Bluetooth bond). The user asked for another try
  * with Connect or Sync. A lost bond cannot be used again, so its key and
  * bond record go too and the next broadcast pairs from scratch.
+ * byConnect: the user tapped Connect and is looking at the watch, so that
+ * pairing may bring up the popup to replace a dropped bond. A Sync does not.
  */
-export function clearDexcomPauses() {
+export function clearDexcomPauses(byConnect) {
   try {
     let st = getDexcomState()
+    if (byConnect && (st.bondStale || st.bondLost)) {
+      const m = String(st.bondStale || st.mac || '').trim().toLowerCase()
+      if (m) st = saveDexcomState({ ...st, replaceMac: m, replaceAt: Date.now() })
+    }
     if (st.bondStale) {
       // Connect: the user asked to try once anyway, over the old bond.
       st = saveDexcomState({ ...st, bondStale: '', staleTry: st.bondStale })
@@ -1242,7 +1302,7 @@ export function clearDexcomPauses() {
       // The pairing that follows is the user's choice: allowed once even
       // over the watch's old bond (staleTry).
       const mac = String(st.mac || '').trim().toLowerCase()
-      saveDexcomState({ ...st, rejectedCode: '', keyRejected: '', slotRefused: '', bondLost: '', keyHex: '', owned: false, noData: 0, staleTry: mac, bondOk: '', keyRefusedN: 0, keyRefusedMac: '' })
+      saveDexcomState({ ...st, rejectedCode: '', keyRejected: '', slotRefused: '', bondLost: '', keyHex: '', owned: false, noData: 0, staleTry: mac, bondOk: '', keyRefusedN: 0, keyRefusedMac: '', keyDropN: 0, keyDropWhy: 'bond lost', authRefusedN: 0 })
       clearWatchBond()
       try {
         trace('dex key dropped: bond lost')
@@ -1255,25 +1315,47 @@ export function clearDexcomPauses() {
   } catch (e) {}
 }
 
-export function getDexcomState() {
-  const raw = readTextFile(DEXCOM_FILE)
-  if (!raw) return emptyDexcomState()
+function parseDexcomState(raw) {
+  if (!raw) return null
   try {
     const o = JSON.parse(raw)
-    return { ...emptyDexcomState(), ...o }
+    return o && typeof o === 'object' ? o : null
   } catch (e) {
-    return emptyDexcomState()
+    return null
   }
+}
+
+/**
+ * The state is written twice, the file and then its copy: a page killed
+ * while writing (e.g. after a link loss) cuts short only one of them. Before
+ * the copy, a cut-short file read as an empty state and the next write lost
+ * the key while the bond record kept it ("Pairing again will break the
+ * Bluetooth bond").
+ */
+export function getDexcomState() {
+  const raw = readTextFile(DEXCOM_FILE)
+  let o = parseDexcomState(raw)
+  if (!o) {
+    o = parseDexcomState(readTextFile(DEXCOM_FILE_COPY))
+    if (o) {
+      try {
+        trace('dex state read from copy (' + (raw ? 'bad' : 'empty') + ' file)')
+      } catch (e) {}
+    }
+  }
+  return o ? { ...emptyDexcomState(), ...o } : emptyDexcomState()
 }
 
 export function saveDexcomState(next) {
   const cur = { ...emptyDexcomState(), ...(next || {}) }
-  writeTextFile(DEXCOM_FILE, JSON.stringify(cur))
+  const text = JSON.stringify(cur)
+  writeTextFile(DEXCOM_FILE, text)
+  writeTextFile(DEXCOM_FILE_COPY, text)
   return cur
 }
 
 export function clearDexcomState() {
-  writeTextFile(DEXCOM_FILE, JSON.stringify(emptyDexcomState()))
+  saveDexcomState(emptyDexcomState())
 }
 
 /**
@@ -1352,6 +1434,37 @@ export function markBondedMac(mac) {
   if (file.bondedMacs.indexOf(m) >= 0) return
   const bondedMacs = file.bondedMacs.concat([m])
   writeBondFile({ ...file, bondedMacs: bondedMacs.slice(-RETIRED_MAX) })
+}
+
+/**
+ * Builds up to 1.9.9 took a setup Zepp OS refused (build false) for an old
+ * bond: after 3 the address went into bondedMacs and the client paused. A
+ * later pairing with that sensor then left out the step that bonds (07).
+ * Undo it once. Counts of the current builds carry refusedWhy.
+ */
+export function repairRefusedBondMark() {
+  try {
+    const st = getDexcomState()
+    const m = String(st.refusedMac || '').trim().toLowerCase()
+    if (!m || st.refusedWhy || !(Number(st.refusedN) >= 3)) return false
+    const file = readBondFile()
+    if (file.bond && String(file.bond.mac).toLowerCase() === m) return false
+    writeBondFile({ ...file, bondedMacs: file.bondedMacs.filter((x) => x !== m) })
+    const same = (v) => String(v || '').trim().toLowerCase() === m
+    saveDexcomState({
+      ...st,
+      refusedMac: '',
+      refusedN: 0,
+      bondStale: same(st.bondStale) ? '' : st.bondStale,
+      staleTry: same(st.staleTry) ? '' : st.staleTry,
+      replaceMac: same(st.replaceMac) ? '' : st.replaceMac,
+      replaceTried: same(st.replaceTried) ? '' : st.replaceTried
+    })
+    trace('dex bond mark removed (setup refused) ' + m)
+    return true
+  } catch (e) {
+    return false
+  }
 }
 
 export function clearWatchBond() {

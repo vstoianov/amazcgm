@@ -47,9 +47,28 @@ globalThis.__PhoneBle = class {
   stopScan() {
     this.scanCb = null
   }
-  connect(mac) {
+  connect(mac, cb) {
     this.connects.push(mac)
+    this.linkCb = cb
     return true
+  }
+  // --- GATT, for the setup checks below ---
+  generateProfileObject() {
+    return { profile: 'AMZCGM', id: 1, pair: false }
+  }
+  startListener(profile, cb) {
+    this.builds = (this.builds || 0) + 1
+    this.prepCb = cb
+    cb({ success: false, code: this.buildFalse ? 'BUILD_FALSE' : 'BUILD_OK' })
+  }
+  trackInstance() {
+    this.tracked = true
+  }
+  destroyTracked() {
+    const had = !!this.tracked
+    this.tracked = false
+    if (had) this.freed = (this.freed || 0) + 1
+    return had
   }
 }
 
@@ -227,6 +246,50 @@ async function run(opts, feed) {
   check('no early connect without carousel', ble.connects.length === 0)
   await sleep(3500)
   check('falls back to GATT connect', ble.connects.length === 1)
+}
+
+{
+  // The setup on a stalled carousel (23 Dec, Active 3 Premium): four at once.
+  const stalled = async (buildFalse) => {
+    pullScanOverBle({})
+    const ble = scans[scans.length - 1]
+    ble.buildFalse = buildFalse
+    ble.scanCb(advert(GOLDEN[0]))
+    for (let i = 0; i < 100 && !ble.linkCb; i++) await sleep(100)
+    ble.linkCb({ connected: true, status: 'connected' })
+    return ble
+  }
+  await Promise.all([
+    (async () => {
+      const ble = await stalled(false)
+      await sleep(100)
+      ble.linkCb({ connected: false, status: 'disconnected' })
+      check('phone early drop: scanning again at once', !!ble.scanCb)
+      await sleep(500)
+      check('phone early drop: nothing built', !ble.builds)
+    })(),
+    (async () => {
+      const ble = await stalled(true)
+      await sleep(1300)
+      check('phone build false: waits for a late prepare', ble.builds === 1 && !ble.scanCb)
+      await sleep(900)
+      check('phone build false: adverts again after 1.5 s', !!ble.scanCb)
+      ble.prepCb({ success: true })
+      check('phone build false: a prepare after that is ignored', !!ble.scanCb && !globalThis.__trace.includes('phone prepare ok'))
+    })(),
+    (async () => {
+      const ble = await stalled(false)
+      await sleep(500)
+      check('phone build ok: instance tracked', ble.builds === 1 && ble.tracked)
+      await sleep(12000)
+      check('phone no prepare: instance freed', ble.freed === 1 && !!ble.scanCb)
+    })()
+  ])
+  const ble = await stalled(true)
+  await sleep(1000)
+  ble.prepCb({ success: true })
+  await sleep(1500)
+  check('phone build false, late prepare: the transfer goes on', globalThis.__trace.includes('phone prepare ok') && !ble.scanCb)
 }
 
 console.log(n + ' checks passed')

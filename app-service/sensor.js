@@ -51,6 +51,18 @@ function alarmApi() {
   return alarmsMod
 }
 
+/**
+ * An alarm sound (up to 30 s) is still playing: exit() would cut it off.
+ * The OS can still destroy the service on its own (~60 s after start).
+ */
+function alarmPlaying() {
+  try {
+    return !!(alarmsMod && alarmsMod.isAlertPlaying && alarmsMod.isAlertPlaying())
+  } catch (e) {
+    return false
+  }
+}
+
 function zoneForMmol(mmol) {
   const n = Number(mmol)
   if (!Number.isFinite(n) || n <= 0) return 'ok'
@@ -234,6 +246,7 @@ AppService({
       const parsed = !!(rawLive && rawLive.parsed)
       if (parsed && rawLive.stopped) {
         // Disconnect in Settings: no relaunch, no alerts, until Connect.
+        if (alarmPlaying()) return
         try {
           trace('svc exit user-stopped')
         } catch (e) {}
@@ -255,7 +268,7 @@ AppService({
         this.state.lastGoodLive = rawLive
       } else {
         this.state.unwantedCount = (this.state.unwantedCount || 0) + 1
-        if (this.state.unwantedCount >= 2) {
+        if (this.state.unwantedCount >= 2 && !alarmPlaying()) {
           try {
             trace('svc exit unwanted n=' + this.state.unwantedCount)
           } catch (e) {}
@@ -430,9 +443,11 @@ AppService({
         !paused &&
         !silent &&
         !grace &&
-        signalDue(now, this.lastSignalAt(), DEX_SIGNAL_COOLDOWN_MS)
+        // Its own cooldown: a "No glucose" just before must not delay it.
+        signalDue(now, this.state.popupNotedAt || 0, DEX_SIGNAL_COOLDOWN_MS)
       ) {
         popupNoted = true
+        this.state.popupNotedAt = now
         this.noteSignalAt(now)
         try {
           trace('svc popup notice posted (popup ' + Math.round((now - live.popupAt) / 1000) + 's)')
@@ -445,7 +460,9 @@ AppService({
           trace('svc signal posted (age ' + Math.round(age / 60000) + ' min)')
         } catch (e) {}
         try {
-          postSignal('No glucose for ' + Math.round(age / 60000) + ' min')
+          // Paused for a rebond: only Connect in the app gets readings back.
+          const hint = paused === 'rebond' ? ' · open AmazCGM and tap Connect' : ''
+          postSignal('No glucose for ' + Math.round(age / 60000) + ' min' + hint)
         } catch (e) {}
       }
     } catch (e) {
