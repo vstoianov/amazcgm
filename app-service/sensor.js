@@ -10,7 +10,11 @@ import {
   getSensor,
   loadSvcSignalAt,
   saveSvcSignalAt,
-  loadDexRelaunchAt
+  loadDexRelaunchAt,
+  loadAlarmState,
+  loadSvcAlarm,
+  saveSvcAlarm,
+  dexcomPauseOf
 } from '../shared/session'
 import { isDexcomSensor, readingIntervalMs, staleAfterMs } from '../shared/sensor-config'
 import {
@@ -19,8 +23,11 @@ import {
   nextBroadcastIn,
   relaunchPending,
   serviceRelaunchDelayS,
-  signalDue
+  signalDue,
+  dexSignalDue,
+  DEX_SIGNAL_COOLDOWN_MS
 } from '../shared/relaunch-timing'
+import { serviceAlarmDue } from '../shared/alarm-repeat'
 import { trace } from '../shared/trace'
 import { fmtGlucose, unitLabel } from '../shared/units'
 
@@ -48,6 +55,18 @@ function alarmApi() {
   return alarmsMod
 }
 
+/**
+ * An alarm sound (up to 30 s) is still playing: exit() would cut it off.
+ * The OS can still destroy the service on its own (~60 s after start).
+ */
+function alarmPlaying() {
+  try {
+    return !!(alarmsMod && alarmsMod.isAlertPlaying && alarmsMod.isAlertPlaying())
+  } catch (e) {
+    return false
+  }
+}
+
 function zoneForMmol(mmol) {
   const n = Number(mmol)
   if (!Number.isFinite(n) || n <= 0) return 'ok'
@@ -70,6 +89,14 @@ function postGlucose(zone, mmol) {
   post('AmazCGM', zone === 'hypo' ? 'Low glucose ' + text : 'High glucose ' + text, 5)
 }
 
+/** A low or high the page has not alarmed for (see serviceAlarmDue). */
+function glucoseNoticeDue(zone, now, intervalMs) {
+  if (zone === 'ok') return false
+  const a = getAlarms()
+  const cfg = zone === 'hypo' ? a.low : a.high
+  return serviceAlarmDue(loadAlarmState(), loadSvcAlarm(), zone, cfg.repeat, now, intervalMs)
+}
+
 function postSignal(content) {
   const m = alarmApi()
   if (m && m.postSignalAlarm) {
@@ -80,6 +107,7 @@ function postSignal(content) {
 }
 
 const RELAUNCH_EVERY_MS = 10 * 60 * 1000
+const POPUP_NOTICE_TEXT = 'Close the pairing popup on the watch - readings are paused'
 
 function serviceTiming() {
   let sensor = null
@@ -93,6 +121,7 @@ function serviceTiming() {
     dex: dex,
     stale: stale,
     relaunch: dex ? interval * 2 : 120000,
+    interval: interval,
     signal: Math.max(20 * 60 * 1000, stale + interval)
   }
 }
@@ -104,9 +133,9 @@ function serviceTiming() {
  * Now at most every 10 minutes, never in a relaunch tick and never in the
  * 90 s before an advert or a planned relaunch.
  */
-function dexSignalAllowed(now, live, relaunchedNow) {
+function dexSignalAllowed(now, live, relaunchedNow, lastAt) {
   if (relaunchedNow) return false
-  if (!signalDue(now, loadSvcSignalAt())) return false
+  if (!dexSignalDue(now, lastAt, live && live.advertPhase)) return false
   return !dexQuietNow(now, live)
 }
 
@@ -140,7 +169,6 @@ AppService({
   state: {
     timeSensor: null,
     staleNoted: false,
-    alertZone: 'ok',
     startedAt: 0,
     lastRelaunchAt: 0,
     lastTraceAt: 0,
@@ -159,7 +187,6 @@ AppService({
     this.state.staleNoted = false
     this.state.rejectNoted = false
     this.state.stuckNoted = false
-    this.state.alertZone = 'ok'
     this.state.startedAt = Date.now()
     this.state.lastRelaunchAt = 0
     this.state.lastTraceAt = 0
@@ -230,6 +257,7 @@ AppService({
       const parsed = !!(rawLive && rawLive.parsed)
       if (parsed && rawLive.stopped) {
         // Disconnect in Settings: no relaunch, no alerts, until Connect.
+        if (alarmPlaying()) return
         try {
           trace('svc exit user-stopped')
         } catch (e) {}
@@ -251,7 +279,7 @@ AppService({
         this.state.lastGoodLive = rawLive
       } else {
         this.state.unwantedCount = (this.state.unwantedCount || 0) + 1
-        if (this.state.unwantedCount >= 2) {
+        if (this.state.unwantedCount >= 2 && !alarmPlaying()) {
           try {
             trace('svc exit unwanted n=' + this.state.unwantedCount)
           } catch (e) {}
@@ -279,13 +307,15 @@ AppService({
       if (
         !silent &&
         !uiFresh &&
-        zone !== 'ok' &&
-        zone !== this.state.alertZone &&
-        age < limits.stale
+        age < limits.stale &&
+        glucoseNoticeDue(zone, now, limits.interval)
       ) {
+        saveSvcAlarm(zone, now)
+        try {
+          trace('svc alarm ' + zone + ' (missed by the app)')
+        } catch (e) {}
         postGlucose(zone, mmol)
       }
-      this.state.alertZone = zone
       // The OS destroys this service ~60s after start (svc onDestroy in traces),
       // so the first per-minute tick must be allowed to act.
       const grace = now - (this.state.startedAt || 0) < SVC_GRACE_MS
@@ -363,10 +393,27 @@ AppService({
       // advert, once per advert, unless the page's own alarm covers it.
       // Libre, or no phase yet: as before (2 s, at most every 10 minutes).
       const dexTimed = limits.dex && nextBroadcastIn(now, live.advertPhase, DEX_PERIOD_MS) >= 0
+      // A paused Dexcom client waits for Connect or Sync: reopening the page
+      // only stops it again (20 Dec: every 5-20 minutes, all afternoon).
+      let paused = ''
+      if (limits.dex) {
+        try {
+          paused = dexcomPauseOf(getSensor())
+        } catch (e) {}
+      }
+      if (paused && uiDeadConfirmed && this.state.pauseNoted !== paused) {
+        this.state.pauseNoted = paused
+        try {
+          trace('svc relaunch skipped: paused ' + paused)
+        } catch (e) {}
+      } else if (!paused) {
+        this.state.pauseNoted = ''
+      }
       let relaunchedNow = false
       if (!uiDead || age <= limits.relaunch) {
         this.state.lastRelaunchAt = 0
       } else if (
+        !paused &&
         !silent &&
         !grace &&
         uiDeadConfirmed &&
@@ -397,15 +444,38 @@ AppService({
           } catch (e) {}
         }
       }
-      if (dexSignalWanted && dexSignalAllowed(now, live, relaunchedNow)) {
+      // 21 Dec: a "pair?" popup after the sensor hung up froze the page for
+      // 17 min; relaunch alarms wait behind it and no app can close it. Ask
+      // the user as soon as the page is confirmed frozen, not at 20 min. The
+      // page is frozen already, so the advert quiet time does not apply.
+      let popupNoted = false
+      if (
+        limits.dex &&
+        live.popupAt &&
+        uiDeadConfirmed &&
+        !paused &&
+        !silent &&
+        !grace &&
+        // Its own cooldown: a "No glucose" just before must not delay it.
+        signalDue(now, this.state.popupNotedAt || 0, DEX_SIGNAL_COOLDOWN_MS)
+      ) {
+        popupNoted = true
+        this.state.popupNotedAt = now
+        this.noteSignalAt(now)
         try {
-          saveSvcSignalAt(now)
+          trace('svc popup notice posted (popup ' + Math.round((now - live.popupAt) / 1000) + 's)')
         } catch (e) {}
+        post('AmazCGM', POPUP_NOTICE_TEXT, 5)
+      }
+      if (dexSignalWanted && !popupNoted && dexSignalAllowed(now, live, relaunchedNow, this.lastSignalAt())) {
+        this.noteSignalAt(now)
         try {
           trace('svc signal posted (age ' + Math.round(age / 60000) + ' min)')
         } catch (e) {}
         try {
-          postSignal('No glucose for ' + Math.round(age / 60000) + ' min')
+          // Paused for a rebond: only Connect in the app gets readings back.
+          const hint = paused === 'rebond' ? ' · open AmazCGM and tap Connect' : ''
+          postSignal('No glucose for ' + Math.round(age / 60000) + ' min' + hint)
         } catch (e) {}
       }
     } catch (e) {
@@ -413,6 +483,25 @@ AppService({
         trace('svc tick err ' + (e && e.message ? e.message : e))
       } catch (e2) {}
     }
+  },
+
+  /**
+   * Last "No glucose" time: the file, or this service's own memory when a
+   * read of the file came back blank (22 Dec: posted every minute).
+   */
+  lastSignalAt() {
+    let fromFile = 0
+    try {
+      fromFile = loadSvcSignalAt()
+    } catch (e) {}
+    return Math.max(fromFile || 0, this.state.signalAt || 0)
+  },
+
+  noteSignalAt(now) {
+    this.state.signalAt = now
+    try {
+      saveSvcSignalAt(now)
+    } catch (e) {}
   },
 
   onDestroy() {

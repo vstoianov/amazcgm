@@ -12,6 +12,7 @@ Releases are built locally and published to GitHub Releases with `scripts/releas
 
 1. Bump the version in **all** of these places:
    - `app.json`: set `app.version.name` (for example `1.6.5`) **and** increase `app.version.code` by one. The Zepp app uses the code to recognise an update.
+   - `shared/version.js`: set `APP_VERSION` and `APP_CODE` to the same values (shown on the Zepp settings page; `npm test` fails if they differ from `app.json`).
    - `package.json`: run `npm version --no-git-tag-version 1.6.5`.
 2. Add a `## 1.6.5` section to the top of `CHANGELOG.md`. Its text becomes the release notes.
 3. Commit and push: `git commit -am "Release 1.6.5" && git push`.

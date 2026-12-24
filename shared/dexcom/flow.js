@@ -465,6 +465,7 @@ export async function pair(io, password, keys, onKey, slot, options) {
       onProof: owned,
       bondFirst: options && options.bondFirst,
       probe: options && options.probe,
+      replace: options && options.replace,
       popup: options && options.popup
     })
     if (done.proof || done.bonded) owned()
@@ -590,6 +591,9 @@ function askBond(io, what, since) {
  *                  (io.probeControl), never a 07. On → { bonded, kept };
  *                  off → { stale }
  *   no 07 reply    the watch holds an old bond (logged); Zepp OS cannot drop it
+ *                  With options.replace too (Connect on a dropped bond):
+ *                  bring up the "pair?" popup first, 07 once it closes
+ *                  (popupFirst). No popup: the probe above, no 07
  *   popup shown    (options.popup, from the page pausing) no writes; after
  *                  it closes 15 s more for 08 01. Never a second mstPair.
  *   08 01          otherwise waited for until the link drops or 20 s
@@ -629,8 +633,12 @@ export async function bondLink(io, options) {
     // 2 s, then 3534. Written 146 ms after mstPair on a clean watch, 3534
     // brought up the pairing popup and ruined the bond step (12:01).
     const probe = opts.probe
-    if (probe && io.probeControl) {
-      await io.sleep(probe.delayMs || 0)
+    const replacing = !!(opts.replace && probe)
+    const accepted = replacing ? await popupFirst(io, opts.popup, now) : false
+    if (accepted) io.log('07 after popup')
+    if (!accepted && probe && io.probeControl) {
+      // popupFirst has already waited longer than the probe's delay.
+      if (!replacing) await io.sleep(probe.delayMs || 0)
       const end = now() + (probe.ms || 0)
       let st = await io.probeControl(probe.ms)
       io.log('3534 probe st ' + st)
@@ -717,6 +725,39 @@ export async function bondLink(io, options) {
 }
 
 /**
+ * Replace the watch's old bond (experimental, not proven on a watch). Zepp
+ * OS cannot delete a bond, but it asks "pair?" when mstPair is called while
+ * one is pending. Accepting that makes a new key, if the sensor is still
+ * connected. Runs after the first mstPair; true once a popup was shown and
+ * closed. The app cannot see whether the user accepted. Nothing is written
+ * and mstPair is never called while the popup is, or was, up (23:55).
+ */
+async function popupFirst(io, pop, now) {
+  if (!pop) return false
+  const from = now()
+  const shown = () => pop.isOpen() || pop.shownAt() >= from
+  await io.sleep(REPLACE_GAP_MS)
+  if (!shown()) askBond(io, 'again (replace)', from)
+  for (let t = 0; t < REPLACE_POPUP_MS && !shown(); t += REPLACE_STEP_MS) await io.sleep(REPLACE_STEP_MS)
+  if (!shown()) {
+    io.log('bond replace: no popup')
+    return false
+  }
+  io.log('bond replace: popup +' + Math.max(0, pop.shownAt() - from) + 'ms')
+  for (let t = 0; t < BOND_POPUP_MAX_MS && pop.isOpen(); t += REPLACE_STEP_MS) await io.sleep(REPLACE_STEP_MS)
+  if (pop.isOpen()) return false
+  io.log('bond replace: popup closed +' + (now() - from) + 'ms')
+  return true
+}
+
+/** Between the two mstPair calls that bring up the popup. */
+export const REPLACE_GAP_MS = 300
+/** The popup must show this soon after the second one. */
+export const REPLACE_POPUP_MS = 2000
+/** Short: 07 must follow the popup's closing at once. */
+const REPLACE_STEP_MS = 50
+
+/**
  * Without a popup and without 08 01 this long after the first mstPair, ask
  * once more (in earlier logs the popup came on the second call).
  */
@@ -732,10 +773,24 @@ export const BOND_POPUP_MAX_MS = 60000
 /** How long after 07 the watch waits for 08 01 (the user may accept late). */
 export const BOND_WAIT_MS = 20000
 
+/** No 4E this long after the request: ask once more (22 Dec, 21:33: no reply in 8 s). */
+export const EGV_RETRY_MS = 3000
+
 export async function readEgv(io, ms) {
+  const total = ms || 8000
+  const isEgv = (b) => b[0] === 0x4e && b.length >= 16
   io.clear()
   io.write('3534', glucoseRequest(), false)
-  const egv = parseEgv(await io.expect('3534', (b) => b[0] === 0x4e && b.length >= 16, ms || 8000))
+  let frame = null
+  try {
+    frame = await io.expect('3534', isEgv, Math.min(EGV_RETRY_MS, total))
+  } catch (e) {
+    if (isFatal(e) || total <= EGV_RETRY_MS) throw e
+    io.log('glucose request again')
+    io.write('3534', glucoseRequest(), false)
+    frame = await io.expect('3534', isEgv, total - EGV_RETRY_MS)
+  }
+  const egv = parseEgv(frame)
   if (!egv) throw flowError('proto', 'bad glucose')
   return egv
 }

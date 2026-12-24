@@ -1,5 +1,9 @@
 import {
   SENSOR_TYPE,
+  dexcomFormJson,
+  dexcomFormOf,
+  mirrorDecision,
+  scanFingerprintFromText,
   dexcomMode,
   dexcomSlot,
   isDexcomSensor,
@@ -10,6 +14,8 @@ import {
   sensorTypeOf,
   staleAfterMs
 } from './sensor-config.js'
+import { APP_VERSION, APP_CODE } from './version.js'
+import { readFileSync } from 'fs'
 
 function check(name, cond) {
   if (!cond) throw new Error(name)
@@ -77,4 +83,45 @@ check('unknown type rejected', threw)
 check('sibionics is not a scan', !looksLikeScan('{"sensorType":"513","code":"ABCD"}'))
 check('empty is not a scan', !looksLikeScan(''))
 check('sensorTypeOf missing', sensorTypeOf({}) === 257)
+
+// Zepp settings form
+const form = dexcomFormJson({ code: ' 1234 ', serial: ' ab12cd ', mode: 'Primary' }, 1700000000000)
+check('form ok', !form.error && typeof form.json === 'string')
+check('form is a scan', looksLikeScan(form.json))
+const fp = parseScanJson(form.json)
+check('form code', fp.code === '1234')
+check('form serial upper', fp.serial === 'AB12CD')
+check('form mode primary', fp.mode === 'primary')
+check('form type', fp.sensorType === SENSOR_TYPE.DEXCOM_ONE_PLUS)
+check('form savedAt', JSON.parse(form.json).savedAt === 1700000000000 && JSON.parse(form.json).source === 'zepp')
+check('form bad code letters', !!dexcomFormJson({ code: '12a4' }).error)
+check('form short code', !!dexcomFormJson({ code: '123' }).error)
+check('form empty code', !!dexcomFormJson({}).error && !!dexcomFormJson(null).error)
+check('form unknown mode coexist', JSON.parse(dexcomFormJson({ code: '0001', mode: 'x' }).json).mode === 'coexist')
+check('form empty serial', JSON.parse(dexcomFormJson({ code: '0001' }).json).serial === '')
+const back = dexcomFormOf(form.json)
+check('form round trip', back && back.code === '1234' && back.serial === 'AB12CD' && back.mode === 'primary' && back.source === 'zepp' && back.savedAt === 1700000000000)
+check('form of libre null', dexcomFormOf(JSON.stringify(libre)) === null)
+check('form of junk null', dexcomFormOf('nope') === null && dexcomFormOf('') === null)
+check('form of android scan', dexcomFormOf('{"sensorType":769,"code":"4321"}').source === '')
+const dexA = '{"sensorType":769,"code":"1234"}'
+const dexB = '{"sensorType":769,"code":"5678"}'
+const fpA = scanFingerprintFromText(dexA)
+const fpB = scanFingerprintFromText(dexB)
+const fpL = scanFingerprintFromText(JSON.stringify(libre))
+check('mirror fps set', !!fpA && !!fpB && !!fpL)
+check('mirror empty phone', mirrorDecision('', fpL, '') === 'mirror')
+check('mirror same sensor', mirrorDecision(dexA, fpA, '') === 'mirror')
+check('mirror phone was last mirror', mirrorDecision(dexA, fpL, fpA) === 'mirror')
+check('mirror user edited', mirrorDecision(dexB, fpL, fpA) === 'phoneNewer')
+check('mirror first report untimed paste', mirrorDecision(dexB, fpL, '') === 'mirror')
+const formOld = dexcomFormJson({ code: '5678' }, 1000).json
+const formNew = dexcomFormJson({ code: '5678' }, 3000).json
+check('mirror old form loses', mirrorDecision(formOld, fpL, '', 2000) === 'mirror')
+check('mirror new form wins', mirrorDecision(formNew, fpL, '', 2000) === 'phoneNewer')
+check('mirror old form loses after mirror', mirrorDecision(formOld, fpL, fpA, 2000) === 'mirror')
+check('mirror no watch fp', mirrorDecision(dexB, '', fpA) === 'mirror')
+const appJson = JSON.parse(readFileSync(new URL('../app.json', import.meta.url), 'utf8'))
+check('version.js matches app.json name', APP_VERSION === appJson.app.version.name)
+check('version.js matches app.json code', APP_CODE === appJson.app.version.code)
 console.log('sensor-config checks passed')

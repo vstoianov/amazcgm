@@ -12,6 +12,7 @@ import {
   resetPageBrightTime
 } from '@zos/display'
 import { Battery } from '@zos/sensor'
+import { getSystemInfo } from '@zos/settings'
 import { BasePage } from '@zeppos/zml/base-page'
 import {
   GEAR_IMG,
@@ -139,6 +140,7 @@ import {
   loadLiveState,
   markAppOpen,
   markPageClosed,
+  markPopupPause,
   getChartWindow,
   setChartWindow,
   addCalPoint,
@@ -151,6 +153,7 @@ import {
   saveUnlockRejectedAt,
   saveBleStuckAt,
   getAlarms,
+  stepAlarmDurationSec,
   setAlarms,
   getGlucoseUnit,
   setGlucoseUnit,
@@ -173,6 +176,7 @@ import {
   stopAlertAudio,
   buzz
 } from '../shared/alarms'
+import { stepAlarmRepeatMin } from '../shared/alarm-repeat'
 import { applyCal } from '../shared/cal-fit'
 import {
   MGDL_PER_MMOL,
@@ -195,8 +199,9 @@ import {
   isSensorServiceRunning
 } from '../shared/bg-service'
 import { every, cancelEvery } from '../shared/defer'
-import { parseScanJson, scanFingerprint, scanFingerprintFromText } from '../shared/sensor-config'
+import { dexcomFormOf, parseScanJson, scanFingerprint, scanFingerprintFromText } from '../shared/sensor-config'
 import { flushTrace, readTraceTail, resetTraceSession, trace } from '../shared/trace'
+import { APP_CODE, APP_VERSION } from '../shared/version'
 import { pullScanOverBle } from '../shared/phone-link'
 import { crc32, utf8Bytes } from '../shared/crypto'
 import {
@@ -230,6 +235,24 @@ import {
 } from './face.layout.js'
 
 /** Glucose in the user's unit ("5.6" or "101"). */
+/** Which build and firmware a log comes from. */
+function traceVersions() {
+  let sys = ''
+  try {
+    const i = getSystemInfo() || {}
+    sys = ' fw=' + (i.firmwareVersion || '?') + ' os=' + (i.osVersion || '?') + ' api=' + (i.minAPI || '?')
+  } catch (e) {}
+  trace('app ' + APP_VERSION + ' (' + APP_CODE + ')' + sys)
+}
+
+function alarmDurationText(sec) {
+  return 'Duration\n' + sec + ' s'
+}
+
+function alarmRepeatText(min) {
+  return 'Repeat\n' + (min ? min + ' min' : 'Off')
+}
+
 function fmtGlu(mmol) {
   return fmtGlucose(mmol, getGlucoseUnit())
 }
@@ -249,6 +272,8 @@ const SYNC_STALE_S = 90
 const SYNC_STATE_KEEP_MS = 2 * 60 * 1000
 /** Bluetooth (max ~60 s: carousel, GATT try, carousel) plus part of the Zepp fallback. */
 const SYNC_WATCHDOG_MS = 80000
+/** How long Sync waits for the Zepp settings before the Bluetooth search. */
+const ZEPP_FIRST_MS = 4000
 /** pullScanOverBle error codes, as watch toasts. */
 const BLE_SYNC_ERROR_TEXT = {
   'ble-off': 'Bluetooth unavailable',
@@ -574,7 +599,6 @@ Page(
       this.calOpen = false
       this.tfOpen = false
       this.alarmOpen = false
-      this.alertZone = 'ok'
       this.overlayW = []
       this.infoW = []
       this.calW = []
@@ -584,6 +608,7 @@ Page(
       this.alarmContainer = null
       this.alarmValW = {}
       this.alarmDurW = {}
+      this.alarmRepW = {}
       this.alarmSoundW = {}
       this.menuListW = null
       this.settingsPollN = 0
@@ -610,7 +635,7 @@ Page(
       try {
         markAppOpen()
       } catch (e) {}
-      this.pullScanFromPhone()
+      this.reconcileWithPhone()
       this.restoreCalFromPhone()
       try {
         onGesture({
@@ -702,6 +727,7 @@ Page(
           (fresh ? 'launch fresh' : 'launch relaunch') +
             (fromSvc ? ' svc' : fromSelf ? ' self' : fromDex ? ' dex' : '')
         )
+        if (fresh) traceVersions()
         if (fresh) {
           const now = Date.now()
           const uiAt = this.bootUiAt || 0
@@ -1150,6 +1176,9 @@ Page(
       try {
         if (this.pageClient && this.pageClient.uiPaused) this.pageClient.uiPaused(false)
       } catch (e) {}
+      try {
+        markPopupPause(false)
+      } catch (e) {}
       this.touchUiAlive()
       this.ensurePoll()
       // The screen was off: always come back on the watch face. The
@@ -1166,13 +1195,31 @@ Page(
       this.refreshGlance()
       // Not while Sync has the sensor link parked for the phone hand-off.
       if (getSessionWanted() && !this.pageClient && !this.syncing) this.resumeSession()
+      // A popup froze the client's timers: the planned scan is overdue, so
+      // start it now instead of waiting for a late timer or a relaunch.
+      try {
+        const c = this.pageClient
+        const due = c && c.kind === 'dexcom' && c.retryDueAt ? c.retryDueAt() : 0
+        if (due && Date.now() > due && !this.syncing && c.kick) {
+          trace('resume: scan overdue ' + Math.round((Date.now() - due) / 1000) + 's, kick')
+          c.kick()
+        }
+      } catch (e) {}
     },
 
     onPause() {
       this.uiPaused = true
+      let late = false
       try {
-        if (this.pageClient && this.pageClient.uiPaused) this.pageClient.uiPaused(true)
+        if (this.pageClient && this.pageClient.uiPaused) late = !!this.pageClient.uiPaused(true)
       } catch (e) {}
+      // A pairing popup (after the sensor hung up, or while connecting or
+      // linked) freezes this page until it is closed; the service then asks the user to close it.
+      if (late) {
+        try {
+          markPopupPause(true)
+        } catch (e) {}
+      }
       this.clearFaceTimer()
       if (this.view !== 'face' || this.settingsOpen) this.faceOnResume = true
       try {
@@ -1270,7 +1317,18 @@ Page(
     },
 
     onCall(req) {
+      if (req && req.method === 'REPORT_SCAN') {
+        // Load from watch, tapped in the Zepp settings.
+        trace('phone asks for watch scan')
+        this.pushScanToPhone(true)
+        return
+      }
       if (req && req.method === 'APPLY_SCAN' && req.params && req.params.json) {
+        // A Dexcom entry saved in the Zepp settings is an explicit retry.
+        if (dexcomFormOf(req.params.json)) {
+          trace('zepp form applied')
+          clearDexcomPauses()
+        }
         if (this.settingsOpen) {
           this.applySettingsIncoming(req.params.json, 'Zepp paste', false)
         } else {
@@ -1334,6 +1392,62 @@ Page(
       })
     },
 
+    /**
+     * Tell the phone which sensor the watch uses, so Zepp settings show it
+     * (a scan from AmazCGM for Android over Bluetooth never passes there).
+     * Resolves with the side service's reply, or null. The phone side often
+     * does not answer (iOS), so this is tried again on every Sync, Send log
+     * and phone request until one report got a reply on this page.
+     */
+    pushScanToPhone(force) {
+      if (!this.request) return Promise.resolve(null)
+      if (this.scanReportBusy) return Promise.resolve(null)
+      let json = ''
+      let fingerprint = ''
+      let appliedAt = 0
+      try {
+        json = getStoredScanText()
+        const sensor = getSensor()
+        fingerprint = scanFingerprint(sensor)
+        appliedAt = Number(sensor && sensor.appliedAt) || 0
+      } catch (e) {}
+      if (!json || !fingerprint) return Promise.resolve(null)
+      if (!force && this.scanReportedFp === fingerprint) return Promise.resolve({ skipped: true })
+      this.scanReportBusy = true
+      return this.askSideService('PUT_WATCH_SCAN', { json, fingerprint, appliedAt }, 10000)
+        .then((reply) => {
+          this.scanReportBusy = false
+          if (!reply) {
+            trace('watch scan to phone failed no reply')
+            return null
+          }
+          this.scanReportedFp = fingerprint
+          trace('watch scan to phone ' + (reply.phoneNewer ? 'phone newer' : reply.mirrored ? 'mirrored' : 'kept'))
+          return reply
+        })
+        .catch((e) => {
+          this.scanReportBusy = false
+          trace('watch scan to phone failed ' + ((e && e.message) || '?'))
+          return null
+        })
+    },
+
+    /**
+     * On open: report the watch's sensor first. The phone's scan is pulled
+     * only when the user entered it after the watch got its sensor, so an
+     * older phone scan never replaces one that came over Bluetooth.
+     */
+    reconcileWithPhone() {
+      if (!this.request) return
+      if (!getStoredScanText()) {
+        this.pullScanFromPhone()
+        return
+      }
+      this.pushScanToPhone().then((reply) => {
+        if (!reply || reply.phoneNewer) this.pullScanFromPhone()
+      })
+    },
+
     pushCalToPhone() {
       if (!this.request) return
       try {
@@ -1374,6 +1488,7 @@ Page(
         const sensor = fromCompanion
           ? applyCompanionScanJson(text)
           : applyScanJsonIfNew(text)
+        this.pushScanToPhone()
         this.setStatus(
           isDexcomSensor(sensor)
             ? 'Applied ' + sensorTag(sensor)
@@ -1824,7 +1939,7 @@ Page(
       setUserStopped(false)
       // Connect is an explicit retry: lift a rejected-code / rejected-key pause,
       // and allow pairing again when the bonded key is gone (rebond).
-      clearDexcomPauses()
+      clearDexcomPauses(true)
       releaseWatchBond()
       const old = this.pageClient || getHeldClient()
       this.pageClient = null
@@ -1847,6 +1962,7 @@ Page(
       this.alarmW = []
       this.alarmValW = {}
       this.alarmDurW = {}
+      this.alarmRepW = {}
       this.alarmSoundW = {}
       this.alarmContainer = null
       const add = (w) => {
@@ -1887,8 +2003,11 @@ Page(
       make(widget.BUTTON, {
         ...ALARM_TEST_BTN,
         click_func: () => {
-          showToast({ text: 'Playing test sound' })
-          playTestAlert(2)
+          // The longer of the two alarm durations, so the user hears their setting.
+          const a = getAlarms()
+          const sec = Math.max(Number(a.low.duration) || 0, Number(a.high.duration) || 0) || 2
+          showToast({ text: 'Playing test sound ' + sec + 's' })
+          playTestAlert(sec)
         }
       })
       make(widget.BUTTON, {
@@ -1933,11 +2052,23 @@ Page(
       })
       this.alarmDurW[key] = make(widget.TEXT, {
         ...layout.durText,
-        text: String(a.duration) + 's'
+        text: alarmDurationText(a.duration)
       })
       make(widget.BUTTON, {
         ...layout.durPlus,
         click_func: () => this.stepAlarmDuration(key, 1)
+      })
+      make(widget.BUTTON, {
+        ...layout.repMinus,
+        click_func: () => this.stepAlarmRepeat(key, -1)
+      })
+      this.alarmRepW[key] = make(widget.TEXT, {
+        ...layout.repText,
+        text: alarmRepeatText(a.repeat)
+      })
+      make(widget.BUTTON, {
+        ...layout.repPlus,
+        click_func: () => this.stepAlarmRepeat(key, 1)
       })
     },
 
@@ -1996,12 +2127,25 @@ Page(
     stepAlarmDuration(key, delta) {
       const cur = getAlarms()[key]
       const next = {}
-      next[key] = { duration: Number(cur.duration) + Number(delta) }
+      next[key] = { duration: stepAlarmDurationSec(cur.duration, delta) }
       const a = setAlarms(next)[key]
       if (a.duration === cur.duration) showToast({ text: 'Limit reached' })
       try {
         if (this.alarmDurW && this.alarmDurW[key]) {
-          this.alarmDurW[key].setProperty(prop.TEXT, String(a.duration) + 's')
+          this.alarmDurW[key].setProperty(prop.TEXT, alarmDurationText(a.duration))
+        }
+      } catch (e) {}
+    },
+
+    stepAlarmRepeat(key, delta) {
+      const cur = getAlarms()[key]
+      const next = {}
+      next[key] = { repeat: stepAlarmRepeatMin(cur.repeat, delta) }
+      const a = setAlarms(next)[key]
+      if (a.repeat === cur.repeat) showToast({ text: 'Limit reached' })
+      try {
+        if (this.alarmRepW && this.alarmRepW[key]) {
+          this.alarmRepW[key].setProperty(prop.TEXT, alarmRepeatText(a.repeat))
         }
       } catch (e) {}
     },
@@ -2012,6 +2156,7 @@ Page(
       this.alarmContainer = null
       this.alarmValW = {}
       this.alarmDurW = {}
+      this.alarmRepW = {}
       this.alarmSoundW = {}
       const list = this.alarmW || []
       this.alarmW = []
@@ -2418,6 +2563,8 @@ Page(
               return
             }
             finish('Sent ' + kb + ' · Zepp app → AmazCGM', true)
+            // The phone link works right now: a good moment to report the sensor.
+            this.pushScanToPhone()
           })
           .catch((e) => {
             if (settled) return
@@ -2509,6 +2656,7 @@ Page(
         const phoneFp = scanFingerprintFromText(text)
         const watch = getSensor()
         if (phoneFp && phoneFp === scanFingerprint(watch)) {
+          this.pushScanToPhone()
           let changed = false
           try {
             changed = updateCalibration(parseScanJson(text).calibration)
@@ -2523,6 +2671,7 @@ Page(
           return
         }
         const sensor = applyCompanionScanJson(text)
+        this.pushScanToPhone()
         showToast({
           text:
             'Got ' +
@@ -2580,6 +2729,7 @@ Page(
             return
           }
           const sensor = applyCompanionScanJson(json)
+          this.pushScanToPhone()
           showToast({
             text:
               'New scan · code ' +
@@ -2611,6 +2761,10 @@ Page(
       this.syncing = true
       this.syncStartedAt = now
       this.bleEvidence = ''
+      // This Sync: the Zepp side service did not answer, and the link was
+      // already restarted after the Bluetooth phone search.
+      this.zeppSilent = false
+      this.syncRestarted = false
       showToast({ text: 'Looking for phone…' })
       this.setSyncState('Looking for phone…')
       this.syncResume = getSessionWanted() || !!this.pageClient
@@ -2624,7 +2778,64 @@ Page(
         this.restartAfterSync()
       }, SYNC_WATCHDOG_MS)
       // Let the toast and menu draw before the radio is reconfigured.
-      setTimeout(() => this.runBluetoothSync(), 300)
+      setTimeout(() => this.syncZeppFirst(), 300)
+    },
+
+    /**
+     * A Dexcom sensor typed in the Zepp settings (no AmazCGM for Android) and
+     * saved after the sensor on the watch was applied: use it at once, with
+     * no Bluetooth search for the phone. Anything else, or no answer within
+     * a few seconds, goes on to the normal Bluetooth sync.
+     */
+    syncZeppFirst() {
+      if (!this.syncing) return
+      if (!this.request) {
+        this.runBluetoothSync()
+        return
+      }
+      this.setSyncState('Checking Zepp settings…')
+      this.askSideService('GET_SCAN_JSON', {}, ZEPP_FIRST_MS)
+        .then((reply) => {
+          if (!this.syncing) return
+          const json = reply && reply.json ? String(reply.json) : ''
+          const form = dexcomFormOf(json)
+          const watch = getSensor()
+          const newer =
+            form &&
+            form.source === 'zepp' &&
+            scanFingerprintFromText(json) &&
+            scanFingerprintFromText(json) !== scanFingerprint(watch) &&
+            form.savedAt > (Number(watch && watch.appliedAt) || 0)
+          if (!newer) {
+            this.runBluetoothSync()
+            return
+          }
+          trace('sync done zepp-first')
+          // Restart the sensor link on the new details, as a Bluetooth sync does.
+          this.parkForSync()
+          clearDexcomPauses()
+          this.applySettingsIncoming(json, 'Zepp', true)
+          this.setSyncState('Got ' + (form.serial || 'sensor') + ' · Zepp')
+          this.endSync()
+          this.restartAfterSync(true)
+        })
+        .catch((e) => {
+          if (!this.syncing) return
+          trace('sync zepp-first skipped ' + ((e && e.message) || ''))
+          this.zeppSilent = true
+          this.runBluetoothSync()
+        })
+    },
+
+    /** Park the sensor link; restartAfterSync brings it back. */
+    parkForSync() {
+      try {
+        if (this.pageClient && this.pageClient.park) this.pageClient.park()
+      } catch (e) {
+        trace('sync park threw ' + ((e && e.message) || ''))
+      }
+      this.pageClient = null
+      clearHeldClient()
     },
 
     /** Clear the in-progress flag and its watchdog. */
@@ -2672,17 +2883,11 @@ Page(
         showToast({ text: 'Sync error: ' + msg })
         this.setSyncState('Failed: ' + msg)
         this.endSync()
-        this.restartAfterSync()
+        if (!this.syncRestarted) this.restartAfterSync()
       }
       try {
         // One GATT client at a time: park the sensor link for the hand-off.
-        try {
-          if (this.pageClient && this.pageClient.park) this.pageClient.park()
-        } catch (e) {
-          trace('sync park threw ' + ((e && e.message) || ''))
-        }
-        this.pageClient = null
-        clearHeldClient()
+        this.parkForSync()
         trace('sync ble start resume=' + (this.syncResume ? 1 : 0))
         let storedCrc = null
         try {
@@ -2715,6 +2920,7 @@ Page(
             }
             if (result.upToDate) {
               trace('sync done up-to-date')
+              this.pushScanToPhone()
               // A Sync is an explicit retry, even when nothing changed.
               clearDexcomPauses()
               const watch = getSensor()
@@ -2744,6 +2950,7 @@ Page(
             this.bleEvidence = evidence
             this.setSyncState(evidence)
             this.restartAfterSync()
+            this.syncRestarted = true
             this.syncViaZepp()
           })
           .catch(failed)
@@ -2754,6 +2961,12 @@ Page(
 
     /** Fallback: the scan pasted in Zepp settings, via the Zepp side service. */
     syncViaZepp() {
+      // The Zepp app did not answer this Sync already: asking again only fails.
+      if (this.zeppSilent) {
+        trace('sync zepp skipped: not reachable')
+        this.zeppUnreachable()
+        return
+      }
       if (!this.request) {
         trace('sync zepp unavailable')
         showToast({ text: 'Phone not found · Zepp not connected' })
@@ -2761,7 +2974,16 @@ Page(
         this.endSync()
         return
       }
-      this.request({ method: 'GET_SCAN_JSON' })
+      let asked
+      try {
+        asked = this.request({ method: 'GET_SCAN_JSON' })
+      } catch (e) {
+        // Zepp messaging refuses to send at all ("send message error").
+        trace('sync zepp threw ' + ((e && e.message) || ''))
+        this.zeppUnreachable()
+        return
+      }
+      asked
         .then((reply) => {
           if (!this.syncing) return
           const json = reply && reply.json
@@ -2775,6 +2997,8 @@ Page(
             return
           }
           trace('sync done zepp')
+          // A Sync is an explicit retry, as on the Bluetooth path.
+          clearDexcomPauses()
           this.applySettingsIncoming(json, 'Zepp', true)
           this.setSyncState('Used scan pasted in Zepp')
           this.endSync()
@@ -2783,11 +3007,17 @@ Page(
         .catch((e) => {
           if (!this.syncing) return
           trace('sync zepp threw ' + ((e && e.message) || ''))
-          showToast({ text: 'Sync failed' })
-          // Keep the Bluetooth evidence in view; the Zepp fallback failing is secondary.
-          this.setSyncState((this.bleEvidence || 'Failed') + ' · Zepp offline')
-          this.endSync()
+          this.zeppUnreachable()
         })
+    },
+
+    /** Sync could not reach the AmazCGM side of the Zepp app. */
+    zeppUnreachable() {
+      if (!this.syncing) return
+      showToast({ text: 'Zepp app not reachable · restart the Zepp app' })
+      // Keep the Bluetooth evidence in view next to it.
+      this.setSyncState((this.bleEvidence ? this.bleEvidence + ' · ' : '') + 'Zepp app not reachable')
+      this.endSync()
     },
 
     hideStatus() {
@@ -4182,11 +4412,8 @@ Page(
         if (this.view !== 'detail' && !this.uiPaused) this.paintLife()
         if (!sample.hasError && mmol) {
           this.bleStuckNotedAt = 0
-          const zone = zoneForMmol(mmol)
-          if (zone !== 'ok' && zone !== this.alertZone) {
-            postGlucoseAlarm(zone, mmol)
-          }
-          this.alertZone = zone
+          // Every reading, also in range: alarms.js decides on first and repeat.
+          postGlucoseAlarm(zoneForMmol(mmol), mmol)
         }
         this.clearRelaunchTimer()
         this.checkServiceAlive()

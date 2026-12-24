@@ -2,6 +2,19 @@
 
 All notable changes to AmazCGM are listed here. The newest version is at the top.
 
+## 1.9.11
+- **Dexcom ONE+ needs only the Zepp app.** Enter the pairing code in the AmazCGM settings; no other phone app.
+- Dexcom ONE+: fewer missed readings.
+- Dexcom ONE+: an old sensor nearby no longer disturbs the new one.
+- Dexcom ONE+: the watch recovers a lost sensor key, or pairs again once by itself.
+- Dexcom ONE+: fewer pairing popups and vibrations, and a reminder when an open popup pauses readings.
+- Dexcom ONE+: when the watch's Bluetooth is blocked, it now tells you to restart the watch.
+- Dexcom ONE+: at most one "No glucose" notice per missed reading.
+- Alarms: the sound lasts the full time you set, up to 30 s, and alarms no longer go silent after several others.
+- Alarms: choose how often a lasting low or high repeats (Off to 120 min; at first 15 min for low, 60 min for high).
+- The Zepp app settings show the sensor in use, also a Libre 2+.
+- **Dexcom check** starts only when you tap **Run check**.
+
 ## 1.9.6
 AmazCGM now works with the Dexcom ONE+ in both modes, **Primary** and **Coexistence**. Both were verified on the watch with a live sensor. The watch no longer skips a new Dexcom sensor as an "old sensor". On the Amazfit Active 3 Premium, Dexcom readings no longer stop until **Disconnect** / **Connect**. Libre 2+ readings come back sooner after the signal was blocked, for example after swimming. The watch face now shows how much sensor life is left.
 

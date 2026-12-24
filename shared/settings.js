@@ -2,6 +2,7 @@ import { LocalStorage } from '@zos/storage'
 import { writeFileSync, readFileSync, rmSync } from '@zos/fs'
 import { trace } from './trace'
 import { normalizeUnit, UNIT_MMOL } from './units'
+import { clampAlarmRepeat } from './alarm-repeat'
 
 const SETTINGS_FILE = 'libreSettings.json'
 const SETTINGS_TMP = 'libreSettings.tmp'
@@ -10,6 +11,28 @@ const LEGACY_CHART_WIN_KEY = 'libreChartWin'
 
 export const HYPO_MMOL = 3.9
 export const HYPER_MMOL = 10.0
+// Alarm sound/vibration length in seconds. 1 s steps up to 10 s, then 5 s.
+export const ALARM_DURATION_MIN_S = 1
+export const ALARM_DURATION_MAX_S = 30
+const ALARM_DURATION_FINE_MAX_S = 10
+
+/** The duration clamped to the allowed range, whole seconds. */
+export function clampAlarmDuration(sec, fallback) {
+  const v = Number(sec)
+  const n = Number.isFinite(v) ? v : Number(fallback) || 3
+  return Math.round(Math.max(ALARM_DURATION_MIN_S, Math.min(ALARM_DURATION_MAX_S, n)))
+}
+
+/** One stepper press: 1 s steps up to 10 s, 5 s steps above (15, 20, 25, 30). */
+export function stepAlarmDurationSec(cur, delta) {
+  const c = clampAlarmDuration(cur)
+  if (delta > 0) {
+    if (c < ALARM_DURATION_FINE_MAX_S) return c + 1
+    return clampAlarmDuration(Math.floor(c / 5) * 5 + 5)
+  }
+  if (c <= ALARM_DURATION_FINE_MAX_S) return clampAlarmDuration(c - 1)
+  return clampAlarmDuration(Math.ceil(c / 5) * 5 - 5)
+}
 
 const CACHE_TTL_MS = 10000
 
@@ -121,10 +144,11 @@ function writeSettingsFile(obj) {
   mirrorToLocalStorage(obj)
 }
 
+/** `repeat`: minutes between alarms while glucose stays low or high; 0: once. */
 export function defaultAlarms() {
   return {
-    low: { mmol: HYPO_MMOL, enabled: true, sound: true, duration: 3 },
-    high: { mmol: HYPER_MMOL, enabled: true, sound: true, duration: 3 }
+    low: { mmol: HYPO_MMOL, enabled: true, sound: true, duration: 3, repeat: 15 },
+    high: { mmol: HYPER_MMOL, enabled: true, sound: true, duration: 3, repeat: 60 }
   }
 }
 
@@ -142,7 +166,8 @@ function normalizeAlarmSide(side, fallback, lo, hi) {
     mmol: Math.round(clampNum(src.mmol != null ? src.mmol : fallback.mmol, lo, hi) * 100) / 100,
     enabled: src.enabled != null ? !!src.enabled : sound,
     sound: sound,
-    duration: Math.round(clampNum(src.duration != null ? src.duration : fallback.duration, 1, 10))
+    duration: clampAlarmDuration(src.duration != null ? src.duration : fallback.duration, fallback.duration),
+    repeat: clampAlarmRepeat(src.repeat, fallback.repeat)
   }
 }
 
@@ -243,13 +268,17 @@ function saveSettings(next) {
       (next.alarms.low.sound ? 1 : 0) +
       '/' +
       next.alarms.low.duration +
-      's high=' +
+      's/' +
+      next.alarms.low.repeat +
+      'm high=' +
       next.alarms.high.mmol +
       '/' +
       (next.alarms.high.sound ? 1 : 0) +
       '/' +
       next.alarms.high.duration +
-      's win=' +
+      's/' +
+      next.alarms.high.repeat +
+      'm win=' +
       next.chartWindow +
       ' unit=' +
       next.unit

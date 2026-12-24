@@ -102,6 +102,25 @@ export function relaunchPending(now, dueAt, withinMs) {
   return left > -60000 && left <= withinMs
 }
 
+/** Dexcom: one "No glucose" per missed reading (the ONE+ sends every 5 min). */
+export const DEX_SIGNAL_COOLDOWN_MS = DEX_PERIOD_MS - 30000
+/** Dexcom "No glucose" goes out this long after the advert, once its try ended. */
+export const DEX_SIGNAL_AFTER_MIN_MS = 15000
+export const DEX_SIGNAL_AFTER_MAX_MS = 120000
+
+/**
+ * Dexcom "No glucose": at most once per period, and only in the 2 minutes
+ * after an advert, when that reading has been missed. Unknown phase: the
+ * 10-minute cooldown.
+ */
+export function dexSignalDue(now, lastAt, phase) {
+  const toNext = nextBroadcastIn(now, phase, DEX_PERIOD_MS)
+  if (toNext < 0) return signalDue(now, lastAt)
+  if (!signalDue(now, lastAt, DEX_SIGNAL_COOLDOWN_MS)) return false
+  const since = DEX_PERIOD_MS - toNext
+  return since >= DEX_SIGNAL_AFTER_MIN_MS && since <= DEX_SIGNAL_AFTER_MAX_MS
+}
+
 /** True when the cooldown since the last "No glucose" notification has passed. */
 export function signalDue(now, lastAt, cooldownMs = SIGNAL_COOLDOWN_MS) {
   const last = Number(lastAt)

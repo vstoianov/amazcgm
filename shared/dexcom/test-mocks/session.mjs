@@ -10,7 +10,7 @@ export const mock = {
 }
 
 function empty() {
-  return { code: '', serial: '', keyHex: '', mac: '', activationMs: 0, lastSequence: 0, lastTxTime: 0, rejectedCode: '', keyRejected: '', slotRefused: '', bondLost: '', bondStale: '', staleTry: '', slot: 0, pendingKeys: null, signNonce: null, owned: false, pairGen: 0, noData: 0 }
+  return { code: '', serial: '', keyHex: '', mac: '', macOk: false, advName: '', pairTries: [], pairAloneAt: 0, otherSince: 0, activationMs: 0, lastSequence: 0, lastTxTime: 0, rejectedCode: '', keyRejected: '', slotRefused: '', bondLost: '', bondStale: '', staleTry: '', slot: 0, pendingKeys: null, signNonce: null, owned: false, pairGen: 0, noData: 0, autoPairMac: '', replaceMac: '', replaceAt: 0, replaceTried: '', keepTest: false, keyRefusedN: 0, refusedN: 0 }
 }
 mock.state = empty()
 
@@ -39,8 +39,12 @@ export function setSessionWanted(on) {
 export function backfillHistory(points) {
   mock.backfilled.push(...points)
 }
-export function clearDexcomPauses() {
+export function clearDexcomPauses(byConnect) {
   if (!mock.state) return
+  mock.state = { ...mock.state, pairTries: [], pairAloneAt: 0, otherSince: 0 }
+  if (byConnect && (mock.state.bondStale || mock.state.bondLost)) {
+    mock.state = { ...mock.state, replaceMac: String(mock.state.bondStale || mock.state.mac || '').toLowerCase(), replaceAt: Date.now() }
+  }
   if (mock.state.bondStale) mock.state = { ...mock.state, bondStale: '', staleTry: mock.state.bondStale }
   if (mock.state.bondLost) {
     mock.state = { ...mock.state, rejectedCode: '', keyRejected: '', slotRefused: '', bondLost: '', keyHex: '', owned: false, noData: 0, staleTry: String(mock.state.mac || '').toLowerCase() }
@@ -67,6 +71,14 @@ export function saveWatchBond(bond) {
 export function getBondedMacs() {
   return mock.bondedMacs.slice()
 }
+export function markBondedMac(mac) {
+  const m = String(mac || '').toLowerCase()
+  if (m && !mock.bondedMacs.includes(m)) mock.bondedMacs = mock.bondedMacs.concat([m])
+}
+/** The real one is checked in session.test.mjs. */
+export function repairRefusedBondMark() {
+  return false
+}
 export function clearWatchBond() {
   mock.bond = null
 }
@@ -75,6 +87,9 @@ export function releaseWatchBond() {
 }
 export function getRetiredMacs() {
   return mock.retiredMacs.slice()
+}
+export function getProvenOldMacs() {
+  return (mock.provenOld || []).slice()
 }
 export function unretireMac(mac) {
   const m = String(mac || '').toLowerCase()
