@@ -5,9 +5,14 @@
 
 **CGM glucose readings directly on your Amazfit watch, over Bluetooth, with no phone in the loop.**
 
-**Current supported sensors**: Libre 2+ (EU), Dexcom G7/ONE+
+**Supported sensors**: Libre 2+ (EU), Dexcom ONE+
 
-For Libre 2+ (EU) the watch connects to the sensor itself, unlocks the Bluetooth stream and shows a new reading every minute. For Dexcom G7/ONE+ the watch pairs once with the 4-digit code. The sensor does not stream: it wakes about every 5 minutes, and each time the watch connects, reads the new value (filling gaps from the sensor's backfill) and disconnects. The sensor would hang up a few seconds later anyway. Your phone can be off, at home or out of battery. You need a phone only once per sensor: NFC in AmazCGM for Android for Libre, or, for ONE+, typing the pairing code in the Zepp app (no extra phone app needed) and keeping the Zepp app open during the first pairing.
+The watch reads the sensor itself: every minute from a Libre 2+, every 5 minutes from a Dexcom ONE+. After the setup your phone can be off, at home or out of battery. You need it once per sensor:
+
+| Sensor | What you need on the phone | Steps |
+|---|---|---|
+| Dexcom ONE+ | Only the **Zepp app** | [Connect a Dexcom ONE+](#connect-a-dexcom-one) |
+| Libre 2+ (EU) | The Zepp app and [AmazCGM for Android](https://github.com/vstoianov/amazcgm-android) (NFC) | [Connect a Libre 2+](#connect-a-libre-2-eu) |
 
 > [!WARNING]
 > **AmazCGM is not a medical device.** It is an independent hobby project. It is not made, approved or supported by Abbott, Dexcom, Zepp Health or Amazfit.
@@ -25,7 +30,7 @@ For Libre 2+ (EU) the watch connects to the sensor itself, unlocks the Bluetooth
 - Watch-face style main screen: date, large time, glucose with trend arrow, and battery. Tap the glucose for the chart screen; tap it again, swipe right or wait 30 seconds to return to the watch face, which is also shown whenever the screen turns back on
 - Live glucose in mmol/L with trend arrow and change since the last reading
 - Chart with 3, 6 and 12 hour windows; tap to step back through up to 72 hours of history
-- Low and high alarms with vibration and sound, also when the app is in the background
+- Low and high alarms with vibration and sound, also when the app is in the background. While glucose stays low or high they repeat as often as you choose (Off to 120 minutes)
 - Optional calibration against finger-stick values
 - Automatic reconnect when the sensor goes out of range, with a background service that reopens the app if the watch closed it
 - Debug log you can copy from the Zepp app settings, for bug reports
@@ -75,41 +80,61 @@ For Libre 2+ (EU) the watch connects to the sensor itself, unlocks the Bluetooth
 
 One release file covers all of these watches. The Zepp app installs the right version for your watch.
 
-You also need either a **FreeStyle Libre 2 Plus sensor, EU version**, and an **Android phone with NFC** once per sensor, or a **Dexcom ONE+** and the 4-digit pairing code printed on its applicator.
+You also need one of these sensors:
 
-Other Libre models (Libre 2 US, Libre 3) and Dexcom G7 are not supported yet. The watch turns down a G7 payload for now: G7 uses the same exchange as ONE+, but it has not been tried on a live sensor. If you run AmazCGM on one of the experimental watches, please report whether the sensor connects. Open an issue either way.
+- **Dexcom ONE+**, with the 4-digit pairing code printed on its applicator.
+- **FreeStyle Libre 2 Plus, EU version**, and an **Android phone with NFC** once per sensor.
 
-## How it works
+Experimental: 
+Not supported yet: Dexcom G7, Libre 2 US and Libre 3. If you run AmazCGM on one of the experimental watches, please open an issue and say whether the sensor connects.
 
-1. **Once per sensor:** scan the sensor with the [AmazCGM for Android](https://github.com/vstoianov/amazcgm-android) Android app. It reads the sensor over NFC and shows its serial number and patch info.
-2. After the scan, AmazCGM for Android is visible to the watch over Bluetooth for 10 minutes. **Make visible to watch** opens a new window. Keep the watch near the phone.
-3. Open AmazCGM on the watch and tap **Sync from phone** in its menu, once. The watch shows the serial and patch it got, and starts the sensor link by itself.
-4. **From then on, the watch works alone.** For Libre it finds the sensor's Bluetooth advert, logs in, sends the unlock command and decrypts each glucose packet on the watch. For Dexcom ONE+ it pairs on the first connection (this can take a little while) and after that reads one value every 5 minutes.
+[Install AmazCGM](#install) first, then connect your sensor.
 
-**Dexcom ONE+.** In the Zepp app go to the AmazCGM settings and pick **Dexcom ONE+**. Type the 4-digit pairing code and, if you have it, the serial, and choose the mode (below). AmazCGM for Android is not needed. If the watch app is open, it takes the details at once; otherwise tap **Sync from phone** on the watch, which reads them from the Zepp app in a few seconds. AmazCGM for Android still works too: pick Dexcom ONE+ there, type the code, tap **Save code**, then **Sync from phone**. The watch advertises nothing of its own: it waits for the sensor, which broadcasts about every 5 minutes under a name starting with `DX02`. A reading older than about 11 minutes (two missed broadcasts) is shown as stale. The menu item **Dexcom check** is a diagnostic: it scans, writes the first auth byte, tries Bluetooth pairing and times the elliptic-curve maths. If pairing fails, read the latest lines with **View log** on the watch, or send the log with **Send log** (it lands in the Zepp app → AmazCGM settings → BLE log). For the first pairing **keep the Zepp app open on the phone and check that it shows the watch as connected** (a quick test: **Send log** on the watch should say "Sent"): the sensor gives the watch only a few seconds to answer, and the watch is too slow for that step, so the phone computes it. If the phone cannot be reached, the status says **Open the Zepp app on the phone to pair**. During pairing the watch vibrates and asks Zepp OS for a Bluetooth pairing; normally no popup appears. If a pairing request ("pair?") does appear while the watch shows **Accept the pairing request now**, accept it. After pairing, readings need no phone. If the watch loses its sensor key, it first tries to get it back (from its bond record, or from the Zepp app's backup). If the key is gone, the watch pairs again by itself once, in a way that keeps the Bluetooth bond; keep the Zepp app open for that. If the status then says **Sensor key lost · pairing again may break the bond**, only **Connect** pairs again.
+## Connect a Dexcom ONE+
 
-**Sensor found, but no reading.** If the watch says **Watch Bluetooth is blocked**, or keeps finding the sensor without a reading, restart the watch first, and once more if needed. This has cleared it on a Bip Max and an Active 3 Premium. Don't uninstall AmazCGM for this: that wipes the sensor key on the watch.
+You need only the **Zepp app**. No other phone app is needed.
 
-**Sensor dropped the Bluetooth bond.** Zepp OS has no way to delete the watch's own copy of a bond. Tap **Connect**, stay with the watch for the next sensor broadcast (up to 5 minutes) and accept the pairing popup at once: this tries to replace the old bond. It is experimental and not yet proven on a watch. If it says **Watch keeps an old bond**, only a factory reset of the watch or the next sensor helps.
+1. Put on the sensor. Keep the 4-digit **pairing code** printed on the applicator.
+2. In the Zepp app, open the **AmazCGM settings** and pick **Dexcom ONE+**.
+3. Type the **pairing code**. The serial (SN on the box) is optional.
+4. Choose the mode:
+   - **Coexistence**: you also use the Dexcom app.
+   - **Primary**: you don't use the Dexcom app with this sensor.
+5. On the watch, open **AmazCGM → Settings → Sync from phone**.
+6. Keep the **Zepp app open** and the watch near the sensor until the first reading. This usually takes about 5 minutes. If the watch asks to pair, accept.
 
-**"Pairing with … failed" or a pairing popup during normal use.** Close it. AmazCGM stands still while such a system popup is open, and no app can close it. The watch reminds you with **Close the pairing popup on the watch - readings are paused**. Readings then go on with the existing pairing; you don't need to pair again. (Accept the popup only right after you tapped **Connect** or set up a new sensor.)
+Done. The watch now reads the sensor every 5 minutes, without the phone.
 
-**Sensor dropped the link.** The sensor hung up right after the watch connected. The watch tries again at once, and otherwise at the next broadcast 5 minutes later; there is nothing to do. If it says **Sensor keeps dropping the link** (6 readings missed in a row), move the watch closer to the sensor, or restart the watch. The ONE+ ends the connection after every reading, so the watch has to connect again every 5 minutes, and a weak signal costs readings sooner than with a Libre 2+. Wear the watch on the same side as the sensor if you can. `rssi` in the log shows the signal: around −90 is weak, −70 is good.
+**New sensor?** Repeat the steps with the new code. The old sensor may stay nearby; pairing can then take 5–10 minutes longer.
 
-**Bluetooth bond lost.** If the sensor accepts the watch's key but the link never encrypts, the watch stops after two tries and shows **Bluetooth bond lost / Tap Connect to pair again**. This happens when the sensor has dropped the Bluetooth bond the watch still keeps, for example after the Dexcom app paired with the sensor. **Connect** pairs again. Zepp OS cannot remove the watch's old bond (Android apps such as xDrip+ remove the phone's bond before every new pairing). So a new pairing with the same sensor runs over that old bond. While the sensor still shares it (after a mode change, or a new Sync of the same sensor), the watch notices that the link is already encrypted and keeps the bond. Once the sensor has dropped it, the pairing can't work. After three refused tries the watch stops and says **Sensor dropped the watch Bluetooth bond / Next sensor pairs normally**. No app can remove that bond, so this sensor can't be used with this watch for the rest of its life. Keep it on the phone; the next sensor has a new address and pairs normally. A factory reset of the watch is the only way to use this sensor on the watch now. To prevent this, the watch keeps a copy of its sensor key on the phone (in the Zepp app). If the watch loses its key, for example after an uninstall or lost data, it takes the key back from the phone (`key restored from phone`) and logs in over the bond it already has, instead of pairing again and breaking the bond. An uninstall also wipes the watch's note of which sensors it is bonded with, while Zepp OS keeps the bond. Without a key on the phone, every pairing with that sensor is then refused, so after three refused tries the watch shows the same **Sensor dropped the watch Bluetooth bond** message. Install updates over the app; don't uninstall it while a sensor is paired. Reinstalling the Zepp app on the phone also deletes the key backup. Pair once, with the Zepp app open, and leave the sensor to the watch. Zepp OS sometimes shows a "pair with DX02…?" popup just after the watch gave up on a connection. Accepting it then does nothing, because the sensor has already hung up, and an app has no way to answer it for you. A new sensor has a new Bluetooth address and pairs without a reset (see **Changing the sensor**). Paired once and left alone, a sensor keeps reading for its whole session.
+## Connect a Libre 2+ (EU)
 
-**Dexcom mode.** AmazCGM for Android lets you choose how the watch pairs:
+1. Scan the sensor with [AmazCGM for Android](https://github.com/vstoianov/amazcgm-android). It reads the sensor over NFC and is then visible to the watch for 10 minutes. **Make visible to watch** starts another 10 minutes.
+2. Keep the watch near the phone.
+3. On the watch, open **AmazCGM → Settings → Sync from phone**. Tap it once.
 
-- **Coexistence** (default): the watch uses the sensor's smart-watch slot, so the Dexcom app on your phone keeps its own connection and keeps working. The watch reads directly from the sensor: the phone is only needed to pair and for the Zepp settings, so it doesn't have to stay near the watch. The watch must be within Bluetooth range of the sensor.
-- **Primary**: the watch takes the slot the Dexcom app uses. The Dexcom app stops getting readings from that sensor. Use it only without the Dexcom app. If the Dexcom app is installed and set up for the sensor, use **Coexistence**: closing the app is not enough. On an iPhone, iOS wakes the app in the background and it takes the slot back. Turning its Bluetooth off afterwards does not give the slot back to the watch. The watch then shows **Phone slot taken (Dexcom app?)**.
+Done. The watch connects by itself and shows a reading every minute, without the phone.
 
-**Changing the sensor.** Type the new ONE+ pairing code (and serial if shown) in the Zepp app → AmazCGM settings, or in AmazCGM for Android, and run **Sync** on the watch. The watch drops the old key, ignores the old sensor if it still broadcasts, and pairs the new one at its next broadcast. Keep the Zepp app open on the phone for that first pairing. No factory reset is needed. In Primary mode, do not pair the new sensor with the Dexcom app as well.
+**New sensor?** Repeat the steps.
 
-Changing the mode means the watch pairs again. Both modes have been verified with a live ONE+ since 1.9.6. The protocol notes in [docs/dexcom-protocol.md](docs/dexcom-protocol.md) record what is known about the sensor.
+## If something goes wrong
 
-**Direct Bluetooth.** After a scan or **Save code**, AmazCGM for Android is visible to the watch over Bluetooth for 10 minutes, and **Sync from phone** gets the scan from there, without the Zepp app. While visible, AmazCGM for Android names the phone `AMZCGM` in Bluetooth, the same way the sensor advertises `ABBOTT<serial>`; the phone's normal name comes back afterwards. With AmazCGM for Android 1.12 or later, the watch reads the scan from the phone's adverts while it searches and does not connect to the phone. That is what makes Sync work on watches such as the Active 3 Premium. Some watches report the phone's advert only once per search and miss pieces of it; when no new piece arrives for 3 seconds, the watch connects to the phone and downloads the scan that way. Older versions of AmazCGM for Android always need that connection. During the attempt the watch pauses its sensor link for a few seconds, so tap **Sync from phone** only once. If it reports "Not found", **Nearby devices** in the AmazCGM menu lists what the scan saw. A scan pasted in the Zepp app settings by an older AmazCGM for Android still works as a fallback.
+| The watch shows | What to do |
+|---|---|
+| **Open the Zepp app on the phone to pair** | Open the Zepp app and check that it shows the watch as connected |
+| **Pairing code rejected** | Check the code in the AmazCGM settings, then **Sync from phone** |
+| **Phone slot taken** | The Dexcom app uses this sensor. Choose **Coexistence**, then **Sync from phone** |
+| **Watch Bluetooth is blocked** | Restart the watch, and once more if needed. Don't uninstall AmazCGM |
+| A pairing popup during normal use | Close it. Readings are paused while it is open, then go on |
+| **Sensor keeps dropping the link** | Move the watch closer to the sensor, or restart the watch |
+| **Sensor key lost**, **Bluetooth bond lost** or **Sensor dropped the Bluetooth bond** | Open the Zepp app, tap **Connect** on the watch and accept the popup at once |
+| **Watch keeps an old bond** | Factory reset the watch, or wait for the next sensor |
 
-Zepp OS gives watch apps no network access, so there is no Wi‑Fi transfer.
+Install updates over the app. Uninstalling AmazCGM deletes the sensor key on the watch.
+
+More about the Dexcom connection: [docs/dexcom-protocol.md](docs/dexcom-protocol.md).
+
+## Credits
 
 The Libre 2 unlock and decryption maths is ported from [DiaBLE](https://github.com/gui-dos/DiaBLE) and [LibreTools](https://github.com/ivalkou/LibreTools). The Dexcom pairing maths (J-PAKE, the proof signature and the glucose frame layout) is derived from [xDrip+](https://github.com/NightscoutFoundation/xDrip) `libkeks` (GPL-3.0-or-later); the app certificates and frame notes come from [DiaBLE](https://github.com/gui-dos/DiaBLE). See [NOTICE](NOTICE) for credits.
 
@@ -146,10 +171,10 @@ Maintainers: see [RELEASING.md](RELEASING.md) for how to publish a release.
 <!-- TODO: add your measured battery life, for example "about N days with a reading every minute" -->
 - Battery of the **Amazfit Bip Max** last about 8-9 days with a reading every minute.
 - Bluetooth on the Bip Max sometimes gets stuck after many hours. AmazCGM detects this, rebuilds the connection and, if that fails, tells you to restart the watch.
-- When the sensor ends (after 15 days) or is replaced, scan the new one with AmazCGM for Android, paste the new JSON in Zepp and tap **Sync from phone** on the watch.
+- When the sensor ends or is replaced, repeat the setup steps for the new one: [Dexcom ONE+](#connect-a-dexcom-one) or [Libre 2+](#connect-a-libre-2-eu).
 - The red **Disconnect** item at the top of the menu stops the sensor link and the background service; the watch then stays disconnected, also after a restart, and the item turns into a green **Connect** until you tap it. To switch to a new sensor while disconnected, tap **Sync from phone**, then **Connect**.
 - Readings stop while the watch is out of Bluetooth range of the sensor, which is usually a few metres. A ONE+ that was out of range is asked for the missed values the next time it connects.
-- Dexcom ONE+ has not had a full day on a watch yet. Pairing, the 5-minute cycle and alarms need a live sensor before they can be called proven. **Dexcom check** in the menu is there for that first session.
+- A Dexcom ONE+ reading older than about 11 minutes (two missed broadcasts) is shown as stale.
 
 ## Reporting a problem
 

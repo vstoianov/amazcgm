@@ -452,8 +452,8 @@ const ALARM_SEC_H =
   ALARM_LABEL_H +
   ALARM_VALUE_H +
   sp(8) +
-  ALARM_ROW_H * 3 +
-  ALARM_ROW_GAP * 2
+  ALARM_ROW_H * 4 +
+  ALARM_ROW_GAP * 3
 const ALARM_LOW_TOP = TITLE_Y + TITLE_H + sp(8)
 const ALARM_HIGH_TOP = ALARM_LOW_TOP + ALARM_SEC_H + ALARM_SEC_GAP
 const ALARM_TEST_Y = ALARM_HIGH_TOP + ALARM_SEC_H + ALARM_SEC_GAP
@@ -475,14 +475,45 @@ function alarmStep(i, text, delta, y) {
   }
 }
 
+/** A "− value +" row; the value has two lines: its name and the setting. */
+function alarmStepper(y) {
+  const btnW = sp(96)
+  const gap = sp(14)
+  const button = (x, text) => ({
+    x: x,
+    y: y,
+    w: btnW,
+    h: ALARM_ROW_H,
+    radius: sp(22),
+    normal_color: COLORS.card,
+    press_color: COLORS.press,
+    text: text,
+    text_size: sp(40),
+    color: COLORS.text
+  })
+  return {
+    minus: button(INSET_X, '−'),
+    text: {
+      x: INSET_X + btnW + gap,
+      y: y,
+      w: CONTENT_W - (btnW + gap) * 2,
+      h: ALARM_ROW_H,
+      color: COLORS.text,
+      text_size: Math.min(sp(26), Math.floor(ALARM_ROW_H * 0.34)),
+      text_style: text_style.WRAP,
+      align_h: align.CENTER_H,
+      align_v: align.CENTER_V,
+      text: ''
+    },
+    plus: button(INSET_X + CONTENT_W - btnW, '+')
+  }
+}
+
 function alarmSection(top, label) {
   const stepY = top + ALARM_LABEL_H + ALARM_VALUE_H + sp(8)
   const soundY = stepY + ALARM_ROW_H + ALARM_ROW_GAP
   const durY = soundY + ALARM_ROW_H + ALARM_ROW_GAP
-  const durBtnW = sp(96)
-  const durGap = sp(14)
-  const durTextW = CONTENT_W - durBtnW * 2 - durGap * 2
-  const durX0 = INSET_X
+  const repY = durY + ALARM_ROW_H + ALARM_ROW_GAP
   return {
     label: {
       x: INSET_X,
@@ -520,41 +551,12 @@ function alarmSection(top, label) {
       text_size: sp(32),
       color: COLORS.text
     },
-    durMinus: {
-      x: durX0,
-      y: durY,
-      w: durBtnW,
-      h: ALARM_ROW_H,
-      radius: sp(22),
-      normal_color: COLORS.card,
-      press_color: COLORS.press,
-      text: '−',
-      text_size: sp(40),
-      color: COLORS.text
-    },
-    durText: {
-      x: durX0 + durBtnW + durGap,
-      y: durY,
-      w: durTextW,
-      h: ALARM_ROW_H,
-      color: COLORS.text,
-      text_size: sp(32),
-      align_h: align.CENTER_H,
-      align_v: align.CENTER_V,
-      text: ''
-    },
-    durPlus: {
-      x: durX0 + durBtnW + durGap + durTextW + durGap,
-      y: durY,
-      w: durBtnW,
-      h: ALARM_ROW_H,
-      radius: sp(22),
-      normal_color: COLORS.card,
-      press_color: COLORS.press,
-      text: '+',
-      text_size: sp(40),
-      color: COLORS.text
-    }
+    durMinus: alarmStepper(durY).minus,
+    durText: alarmStepper(durY).text,
+    durPlus: alarmStepper(durY).plus,
+    repMinus: alarmStepper(repY).minus,
+    repText: alarmStepper(repY).text,
+    repPlus: alarmStepper(repY).plus
   }
 }
 

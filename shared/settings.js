@@ -2,6 +2,7 @@ import { LocalStorage } from '@zos/storage'
 import { writeFileSync, readFileSync, rmSync } from '@zos/fs'
 import { trace } from './trace'
 import { normalizeUnit, UNIT_MMOL } from './units'
+import { clampAlarmRepeat } from './alarm-repeat'
 
 const SETTINGS_FILE = 'libreSettings.json'
 const SETTINGS_TMP = 'libreSettings.tmp'
@@ -143,10 +144,11 @@ function writeSettingsFile(obj) {
   mirrorToLocalStorage(obj)
 }
 
+/** `repeat`: minutes between alarms while glucose stays low or high; 0: once. */
 export function defaultAlarms() {
   return {
-    low: { mmol: HYPO_MMOL, enabled: true, sound: true, duration: 3 },
-    high: { mmol: HYPER_MMOL, enabled: true, sound: true, duration: 3 }
+    low: { mmol: HYPO_MMOL, enabled: true, sound: true, duration: 3, repeat: 15 },
+    high: { mmol: HYPER_MMOL, enabled: true, sound: true, duration: 3, repeat: 60 }
   }
 }
 
@@ -164,7 +166,8 @@ function normalizeAlarmSide(side, fallback, lo, hi) {
     mmol: Math.round(clampNum(src.mmol != null ? src.mmol : fallback.mmol, lo, hi) * 100) / 100,
     enabled: src.enabled != null ? !!src.enabled : sound,
     sound: sound,
-    duration: clampAlarmDuration(src.duration != null ? src.duration : fallback.duration, fallback.duration)
+    duration: clampAlarmDuration(src.duration != null ? src.duration : fallback.duration, fallback.duration),
+    repeat: clampAlarmRepeat(src.repeat, fallback.repeat)
   }
 }
 
@@ -265,13 +268,17 @@ function saveSettings(next) {
       (next.alarms.low.sound ? 1 : 0) +
       '/' +
       next.alarms.low.duration +
-      's high=' +
+      's/' +
+      next.alarms.low.repeat +
+      'm high=' +
       next.alarms.high.mmol +
       '/' +
       (next.alarms.high.sound ? 1 : 0) +
       '/' +
       next.alarms.high.duration +
-      's win=' +
+      's/' +
+      next.alarms.high.repeat +
+      'm win=' +
       next.chartWindow +
       ' unit=' +
       next.unit

@@ -308,6 +308,11 @@ What the client does:
 - With no stored key, one missed broadcast clears the phase: DX02ea's phase hid DX02b2 from 10:44 to 10:59.
 - A fresh launch logs `app <version> (<code>) fw=… os=… api=…`.
 
+**Two sensors in range (23 Dec, Active 3 Premium).** An expired DX02ea next to the new DX02b2 kept the watch from working until it was thrown away. The advert name is not linked to the code or serial ([xDrip docs](https://navid200.github.io/xDrip/docs/Dexcom/G7.html): the last two characters can be anything), so only the pairing code tells which sensor is the right one. Before, any `DX02…` name was accepted even with a stored key: the old sensor refused that key, and two refusals dropped it, on the phone too. That fits the key lost that day, but the moment was not logged. Now:
+- **Own sensor (`ownSensor()`):** the address in the bond record, or `mac` with `macOk`, set only when a sensor accepts the code (`rememberOwn`), with its name `advName`. Scans take only that address or that full name (LoopKit's G7SensorKit also connects to the known name only). Others: `other sensor ignored <mac> <name>`. After 30 minutes without the own sensor and another one seen: **Another Dexcom sensor is near / New sensor? Enter its code, then Sync**.
+- **Pairing:** a refusal is noted per address (`pairTries`, `code refused by <mac> 1/3`), the phase is cleared, and the next full scan skips that address (`sensor skipped …`). Two pairings in a row without any 3538 data count the same way for one scan (`no answer from …`). If a full scan sees nobody else (`no other sensor in range`), the skipped one may be tried again for 15 minutes, at its own phase. **Pairing code rejected** needs 3 refusals and no other sensor on the list.
+- A new code, Connect and Sync clear these notes.
+
 **Keep-alive test (Dexcom check).** Can the ONE+ stay connected like a Libre 2+? No source shows an app keeping it connected between readings. **Keep-alive test** arms `keepTest`; after the next reading the client sends `06 19` once and holds the link up to 2 minutes: `keep-alive test: reply …`, `keep-alive test: link ended by sensor +Ns`. Without it the sensor hangs up after 2–3 s. It is disarmed before sending and normal readings never send it.
 
 **"No glucose" once per missed reading.** The service kept the time of its last "No glucose" in `libreSvc.json`, together with `aliveAt`, and rewrote the file every minute. Reads of it often came back blank, so the time was lost and the notice came every minute (08:53, 08:54, 08:58, 08:59…). It has its own file now (`svcSignal.txt`), and the service also keeps it in memory. For Dexcom it goes out at most once per 5-minute period, only 15 s–2 min after an advert (that reading was missed); with no known phase every 10 minutes.
@@ -349,9 +354,9 @@ The derived 16-byte key is stored on the watch (`dexcomState.json`) together wit
 
 ### Changing the sensor
 
-A new scan with a different code or serial (`sameSensor` false in `applyDexcomScan`, `shared/session.js`) wipes the Dexcom state (key, MAC, pauses). It also clears the bond record and adds the old sensor's MAC to `retiredMacs` (last 3, in `dexcomBond.json`).
+A new scan with a different code or serial (`sameSensor` false in `applyDexcomScan`, `shared/session.js`) wipes the Dexcom state (key, MAC, pauses) and clears the bond record. On a new code the address in the bond record and the stored one go into `retiredMacs` (last 6, in `dexcomBond.json`). An address that had accepted the old code also goes into `provenOld` with that code: it is never probed. Going back to that code frees it.
 - The new sensor has a new address with no bond on the watch, so the pairing takes the clean path: phone solve, `mstPair` before `07`, `08 01`, `bond saved`. No factory reset is needed. The old sensor's bond stays in the watch's store (Zepp OS cannot remove it) but belongs to another address.
-- A ONE+ keeps advertising for a while after its session ends. `scanOnce` skips retired addresses (`old sensor ignored …`, once per scan); otherwise J-PAKE with the new code would end in `auth 0` and, after 3 tries, **Pairing code rejected**.
+- A ONE+ keeps advertising for a while after its session ends. `scanOnce` skips retired addresses (`old sensor ignored …`, once per scan).
 - The bond record stores the code as well, and `bondFor()` needs serial and code to match. Scans without a serial therefore never tie an old record to a new sensor (which would wrongly pause with `rebond`).
 
 ### Wrong code, stale key
@@ -520,6 +525,13 @@ Elliptic-curve points are kept in Jacobian coordinates through each scalar multi
 - The watch's QuickJS has no `BigInt`. The curve maths runs on the plain-number limb arithmetic in `shared/dexcom/bn.js`, which is slower; that is why the time-critical part of pairing runs on the phone.
 - Whether ONE+ drops the official app while the watch is connected. Not measured. The client disconnects after the reading and sleeps until about 10 seconds before the next expected advert.
 - What the ONE+ advert name holds after `DX02`. The watch takes any `DX02…` name (or a stored MAC, or a nameless advert with service `FEBC`). A serial is used as a filter only when it is written as a full advert name (`DX02…`).
+
+## Notes for users who want the details
+
+- **Primary and the Dexcom app.** Closing the Dexcom app is not enough: on an iPhone, iOS wakes it in the background and it takes the slot back. Turning its Bluetooth off afterwards does not give the slot back to the watch. With the Dexcom app installed for the sensor, use Coexistence.
+- **Uninstalling.** An uninstall wipes the key and the bond record on the watch, while Zepp OS keeps the bond. The Zepp app holds a backup of the key; reinstalling the Zepp app deletes that too. Without any key, a new pairing with the same sensor may be refused.
+- **Signal.** `rssi` in the log: about −90 is weak, −70 is good. Wearing the watch on the same side as the sensor helps.
+- **Sync from AmazCGM for Android.** After a scan or **Save code** the phone is visible for 10 minutes under the Bluetooth name `AMZCGM`. With version 1.12 or later the watch reads the scan from the phone's adverts, without connecting. When no new piece arrives for 3 seconds, or with an older version, it connects and downloads the scan. If Sync reports "Not found", **Nearby devices** lists what the search saw. A Dexcom ONE+ can also be set up this way.
 
 ## Tests
 

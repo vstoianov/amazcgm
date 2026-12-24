@@ -122,5 +122,23 @@ tick(31000)
 check('stalled prepare retried a limited number of times', media.players.length > 1 && media.players.length <= 10)
 check('nothing left running', !alarms.isAlertPlaying())
 
+// 8. A lasting low: the repeat time survives Zepp OS closing and reopening the
+// app (a fresh copy of the modules on the same files).
+reset({ prepare: true, complete: null })
+const { setAlarms } = await import('./settings.js')
+setAlarms({ low: { repeat: 15, duration: 2 } })
+const low = () => zos.notes.filter((x) => x.content.indexOf('Low glucose') === 0).length
+alarms.postGlucoseAlarm('hypo', 3.4)
+tick(5 * 60000)
+alarms.postGlucoseAlarm('hypo', 3.3)
+check('one alarm for the first 5 minutes', low() === 1)
+check('state is on file', JSON.parse(zos.files.get('alarmState.json')).zone === 'hypo')
+const reopened = await import('./alarms.js?reopened')
+reopened.postGlucoseAlarm('hypo', 3.3)
+check('reopened: no early alarm', low() === 1)
+tick(10 * 60000)
+reopened.postGlucoseAlarm('hypo', 3.2)
+check('reopened: the repeat comes on time', low() === 2)
+
 mock.timers.reset()
 console.log(n + ' alarm checks passed')

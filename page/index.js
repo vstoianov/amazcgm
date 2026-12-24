@@ -176,6 +176,7 @@ import {
   stopAlertAudio,
   buzz
 } from '../shared/alarms'
+import { stepAlarmRepeatMin } from '../shared/alarm-repeat'
 import { applyCal } from '../shared/cal-fit'
 import {
   MGDL_PER_MMOL,
@@ -242,6 +243,14 @@ function traceVersions() {
     sys = ' fw=' + (i.firmwareVersion || '?') + ' os=' + (i.osVersion || '?') + ' api=' + (i.minAPI || '?')
   } catch (e) {}
   trace('app ' + APP_VERSION + ' (' + APP_CODE + ')' + sys)
+}
+
+function alarmDurationText(sec) {
+  return 'Duration\n' + sec + ' s'
+}
+
+function alarmRepeatText(min) {
+  return 'Repeat\n' + (min ? min + ' min' : 'Off')
 }
 
 function fmtGlu(mmol) {
@@ -590,7 +599,6 @@ Page(
       this.calOpen = false
       this.tfOpen = false
       this.alarmOpen = false
-      this.alertZone = 'ok'
       this.overlayW = []
       this.infoW = []
       this.calW = []
@@ -600,6 +608,7 @@ Page(
       this.alarmContainer = null
       this.alarmValW = {}
       this.alarmDurW = {}
+      this.alarmRepW = {}
       this.alarmSoundW = {}
       this.menuListW = null
       this.settingsPollN = 0
@@ -1953,6 +1962,7 @@ Page(
       this.alarmW = []
       this.alarmValW = {}
       this.alarmDurW = {}
+      this.alarmRepW = {}
       this.alarmSoundW = {}
       this.alarmContainer = null
       const add = (w) => {
@@ -2042,11 +2052,23 @@ Page(
       })
       this.alarmDurW[key] = make(widget.TEXT, {
         ...layout.durText,
-        text: String(a.duration) + 's'
+        text: alarmDurationText(a.duration)
       })
       make(widget.BUTTON, {
         ...layout.durPlus,
         click_func: () => this.stepAlarmDuration(key, 1)
+      })
+      make(widget.BUTTON, {
+        ...layout.repMinus,
+        click_func: () => this.stepAlarmRepeat(key, -1)
+      })
+      this.alarmRepW[key] = make(widget.TEXT, {
+        ...layout.repText,
+        text: alarmRepeatText(a.repeat)
+      })
+      make(widget.BUTTON, {
+        ...layout.repPlus,
+        click_func: () => this.stepAlarmRepeat(key, 1)
       })
     },
 
@@ -2110,7 +2132,20 @@ Page(
       if (a.duration === cur.duration) showToast({ text: 'Limit reached' })
       try {
         if (this.alarmDurW && this.alarmDurW[key]) {
-          this.alarmDurW[key].setProperty(prop.TEXT, String(a.duration) + 's')
+          this.alarmDurW[key].setProperty(prop.TEXT, alarmDurationText(a.duration))
+        }
+      } catch (e) {}
+    },
+
+    stepAlarmRepeat(key, delta) {
+      const cur = getAlarms()[key]
+      const next = {}
+      next[key] = { repeat: stepAlarmRepeatMin(cur.repeat, delta) }
+      const a = setAlarms(next)[key]
+      if (a.repeat === cur.repeat) showToast({ text: 'Limit reached' })
+      try {
+        if (this.alarmRepW && this.alarmRepW[key]) {
+          this.alarmRepW[key].setProperty(prop.TEXT, alarmRepeatText(a.repeat))
         }
       } catch (e) {}
     },
@@ -2121,6 +2156,7 @@ Page(
       this.alarmContainer = null
       this.alarmValW = {}
       this.alarmDurW = {}
+      this.alarmRepW = {}
       this.alarmSoundW = {}
       const list = this.alarmW || []
       this.alarmW = []
@@ -4376,11 +4412,8 @@ Page(
         if (this.view !== 'detail' && !this.uiPaused) this.paintLife()
         if (!sample.hasError && mmol) {
           this.bleStuckNotedAt = 0
-          const zone = zoneForMmol(mmol)
-          if (zone !== 'ok' && zone !== this.alertZone) {
-            postGlucoseAlarm(zone, mmol)
-          }
-          this.alertZone = zone
+          // Every reading, also in range: alarms.js decides on first and repeat.
+          postGlucoseAlarm(zoneForMmol(mmol), mmol)
         }
         this.clearRelaunchTimer()
         this.checkServiceAlive()

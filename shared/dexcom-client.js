@@ -34,6 +34,7 @@ import {
   getBondedMacs,
   markBondedMac,
   repairRefusedBondMark,
+  getProvenOldMacs,
   getRetiredMacs,
   unretireMac,
   getBlePids
@@ -229,6 +230,15 @@ const ASSIST_SOLVE_MS = 3000
 const ASSIST_PING_MS = 4000
 /** While scanning to pair, the phone link is checked this often. */
 const ASSIST_PING_EVERY_MS = 20000
+/** Pairing: a sensor that refused the code this often, with no other in range, pauses. */
+const CODE_REFUSED_LIMIT = 3
+/** Pairings in a row a sensor left unanswered before one full scan skips it. */
+const NO_ANSWER_LIMIT = 2
+/** A full scan saw no other sensor: a skipped one may be tried again this long. */
+const PAIR_ALONE_MS = 15 * 60 * 1000
+/** Own sensor unseen this long while another Dexcom sensor is near: tell the user. */
+const OTHER_NEAR_MS = 30 * 60 * 1000
+const OTHER_NEAR_TEXT = 'Another Dexcom sensor is near\nNew sensor? Enter its code, then Sync'
 const PHONE_NEEDED = 'Open the Zepp app on the phone to pair'
 /** A probed retired address refused the code: it is the old sensor. */
 const OLD_ONLY_TEXT = 'Only the old sensor in range\nCheck the new one, then Sync'
@@ -422,6 +432,16 @@ export function createDexcomClient(initialHooks) {
   let codeRejects = 0
   // Set while a session pairs with a retired address (scanOnce: oldOnly).
   let probeMac = ''
+  // Advert name of the sensor this session talks to, and whether it answered
+  // the pairing (3538 data).
+  let foundName = ''
+  let sensorAnswered = false
+  let pairingBegun = false
+  // The last scan: a full period? And the sensor it skipped for refusing the
+  // code or not answering, with the time it was seen.
+  let scanFull = false
+  let scanSkipped = null
+  let scanSawOther = false
   let mathHeld = false
   // Last successful reply from the phone (side service).
   let lastPhoneOkAt = 0
@@ -803,6 +823,7 @@ export function createDexcomClient(initialHooks) {
     const bytes = toBytes(data, length)
     if (!bytes.length) return
     // Auth messages are few; their opcodes show where a pairing stops.
+    if (id === '3538') sensorAnswered = true
     if (id === '3535') quiet('rx 3535 ' + bytesToHex(bytes.subarray(0, 2)))
     notes[id].push(bytes)
   }
@@ -940,6 +961,53 @@ export function createDexcomClient(initialHooks) {
     quiet('BLE rebuilt (' + why + ')')
   }
 
+  /**
+   * The sensor that has accepted this code, { mac, name }, or null. Its bond
+   * record says so, or macOk (set when a sensor accepts the code). A mac from
+   * a build before macOk may be another sensor's and does not count.
+   */
+  function ownSensor(s) {
+    const st = getDexcomState()
+    const stMac = st.macOk ? String(st.mac || '').trim().toLowerCase() : ''
+    const bond = bondFor(s)
+    const mac = bond && bond.mac ? String(bond.mac).trim().toLowerCase() : stMac
+    return mac ? { mac: mac, name: mac === stMac ? String(st.advName || '') : '' } : null
+  }
+
+  /** This sensor accepted the code: from now on the watch talks only to it. */
+  function rememberOwn(mac) {
+    const m = String(mac).toLowerCase()
+    const st = getDexcomState()
+    const name = foundName || (String(st.mac || '').toLowerCase() === m ? st.advName : '') || ''
+    const tried = Array.isArray(st.pairTries) && st.pairTries.length
+    if (st.macOk && String(st.mac).toLowerCase() === m && (st.advName || '') === name && !tried && !st.otherSince) return st
+    return patchState({ mac: mac, macOk: true, advName: name, pairTries: [], pairAloneAt: 0, otherSince: 0 })
+  }
+
+  /** What pairing with sensors that have not accepted the code came to. */
+  function pairTries() {
+    const list = getDexcomState().pairTries
+    return Array.isArray(list) ? list : []
+  }
+
+  /** Note a refusal (n) or an unanswered pairing (miss) for an address. */
+  function notePairTry(mac, refused) {
+    const m = String(mac).toLowerCase()
+    const list = pairTries()
+    const old = list.filter((x) => x.mac === m)[0] || { n: 0, miss: 0 }
+    const e = { mac: m, name: foundName, n: old.n + (refused ? 1 : 0), miss: refused ? 0 : old.miss + 1 }
+    patchState({ pairTries: list.filter((x) => x.mac !== m).concat([e]).slice(-4) })
+    return e
+  }
+
+  /** Leave this sensor out of the scan, so that another one gets its turn. */
+  function skipInPairing(mac) {
+    const e = pairTries().filter((x) => macMatches(x.mac, mac))[0]
+    if (!e || !(e.n > 0 || e.miss >= NO_ANSWER_LIMIT)) return false
+    if (e.n >= CODE_REFUSED_LIMIT) return true
+    return Date.now() - (Number(getDexcomState().pairAloneAt) || 0) >= PAIR_ALONE_MS
+  }
+
   /** '' when the radio scan started, otherwise why not. */
   function startRadio(onDevice) {
     try {
@@ -953,7 +1021,15 @@ export function createDexcomClient(initialHooks) {
   function scanOnce(gen, s) {
     const known = loadAdvertPhase() >= 0
     const ms = dropTry ? DROP_SCAN_MS : known ? SCAN_KNOWN_MS : SCAN_UNKNOWN_MS
-    const storedMac = getDexcomState().mac
+    // A sensor accepted the code: only that one. Another (an expired one, a
+    // family member's) would refuse our key, and two refusals drop it.
+    const own = ownSensor(s)
+    const storedMac = own ? own.mac : ''
+    const isOwn = (device) =>
+      macMatches(device && device.dev_addr, own.mac) || (!!own.name && sameText(deviceName(device), own.name))
+    scanFull = ms === SCAN_UNKNOWN_MS
+    scanSkipped = null
+    scanSawOther = false
     // Earlier sensors, unless one is the current sensor's stored address.
     let retired = []
     try {
@@ -966,7 +1042,11 @@ export function createDexcomClient(initialHooks) {
     // in the state: Zepp OS closed the page every 5 minutes, before a scan
     // could end, and a Sync or restart makes a new client (20 Dec).
     const st0 = getDexcomState()
-    const refused = Array.isArray(st0.oldRefused) ? st0.oldRefused : []
+    const refused = Array.isArray(st0.oldRefused) ? st0.oldRefused.slice() : []
+    // Sensors that had accepted an earlier code: never the current one.
+    try {
+      getProvenOldMacs().forEach((m) => refused.push(m))
+    } catch (e) {}
     /** The saved mark { mac, at } while fresh, read at each sighting. */
     const freshMark = () => {
       const st = getDexcomState()
@@ -998,6 +1078,15 @@ export function createDexcomClient(initialHooks) {
       scanCount++
       const onDevice = (device) => {
         if (done || !alive(gen)) return
+        if (own) {
+          if (isOwn(device)) {
+            finish(null, device)
+          } else if (!scanSawOther && advertMatches(device, null, '')) {
+            scanSawOther = true
+            quiet('other sensor ignored ' + formatMac(device.dev_addr).toLowerCase() + ' ' + (deviceName(device) || '-'))
+          }
+          return
+        }
         if (retired.length && retired.some((m) => macMatches(device && device.dev_addr, m))) {
           const old = formatMac(device && device.dev_addr).toLowerCase()
           const name = deviceName(device) || '-'
@@ -1023,7 +1112,15 @@ export function createDexcomClient(initialHooks) {
           }
           return
         }
-        if (advertMatches(device, s, storedMac)) finish(null, device)
+        if (!advertMatches(device, s, '')) return
+        if (skipInPairing(device.dev_addr)) {
+          if (!scanSkipped) {
+            quiet('sensor skipped ' + formatMac(device.dev_addr).toLowerCase() + ' ' + (deviceName(device) || '-'))
+          }
+          scanSkipped = { at: Date.now() }
+          return
+        }
+        finish(null, device)
       }
       let why = startRadio(onDevice)
       if (why) {
@@ -1631,7 +1728,7 @@ export function createDexcomClient(initialHooks) {
       quiet('no phone key (bond key differs)')
       return null
     }
-    patchState({ mac: mac, keyHex: rec.keyHex, owned: true, slot: slot, pairGen: PAIR_GEN, noData: 0, keyRestored: true, keyDropWhy: '', authRefusedN: 0 })
+    patchState({ mac: mac, macOk: true, advName: '', keyHex: rec.keyHex, owned: true, slot: slot, pairGen: PAIR_GEN, noData: 0, keyRestored: true, keyDropWhy: '', authRefusedN: 0 })
     saveWatchBond({ mac: mac, serial: String(rec.serial || ''), code: String(rec.code || ''), keyHex: rec.keyHex, slot: slot, at: Date.now(), overOld: false })
     quiet('key restored from phone for ' + mac + (wiped ? ' (store wiped)' : ''))
     return getDexcomState()
@@ -1833,8 +1930,8 @@ export function createDexcomClient(initialHooks) {
     // A pairing over the watch's old bond is allowed: if that bond still
     // encrypts the link, the bond step keeps it (3534 probe, no 07). A bond
     // the sensor dropped fails once and pauses (bondstale, after pairing).
-    const knownMac = String(state.mac || '').trim().toLowerCase()
-    const overOldBond = !key && oldWatchBond(knownMac)
+    const ownNow = ownSensor(s)
+    const knownMac = ownNow ? ownNow.mac : String(state.mac || '').trim().toLowerCase()
     quiet('bond key=' + (key ? 1 : 0) + ' oldBond=' + (oldWatchBond(knownMac) ? 1 : 0))
     // A pairing without the phone cannot finish: do not build keys or scan
     // for it. The phone also makes the keys (DEX_KEYS) right after this.
@@ -1861,8 +1958,11 @@ export function createDexcomClient(initialHooks) {
     scanNext = false
     const device = direct ? null : await scanOnce(gen, s)
     const mac = direct ? dropMac : formatMac(device && device.dev_addr)
-    // Its address is stored only once it accepts the code: an old sensor's
-    // stored address would pass every later scan.
+    foundName = device ? String(deviceName(device) || '') : foundName
+    sensorAnswered = false
+    pairingBegun = false
+    // Its address is stored only once it accepts the code (rememberOwn): an
+    // old sensor's stored address would pass every later scan.
     if (device && device.retiredProbe) probeMac = String(mac).toLowerCase()
     // 11 Dec evening (20:11): a scan started after the advert found the
     // sensor at its own start and moved the phase from 62 s to 69 s. Only a
@@ -1871,6 +1971,7 @@ export function createDexcomClient(initialHooks) {
     // A retry finds the sensor late in the same broadcast: it dates nothing.
     if (!dropTry) dropFoundAt = foundAt
     dropMac = mac
+    const overOldBond = !key && oldWatchBond(mac)
     if (!dropTry && (loadAdvertPhase() < 0 || foundAt - scanStartedAt >= PHASE_FROM_SCAN_MS)) rememberPhase(foundAt)
     missStreak = 0
     foundMs = foundAt
@@ -1972,7 +2073,6 @@ export function createDexcomClient(initialHooks) {
       if (key && instantDrop && !setupRefused && e && e.code === 'link') e.earlyDrop = true
       throw e
     }
-    if (state.mac !== mac && !probeMac) state = patchState({ mac: mac })
     const macLower = String(mac).toLowerCase()
     // A stored-key reconnect on this address once switched 3534 on.
     const bondProven = !!key && String(state.bondOk || '').toLowerCase() === macLower
@@ -2066,7 +2166,9 @@ export function createDexcomClient(initialHooks) {
           throw e
         }
         accepted = true
+        rememberOwn(mac)
         if (Number(state.authRefusedN)) patchState({ authRefusedN: 0 })
+        state = getDexcomState()
         if (st.bonded && !state.owned) markOwned()
         if (bondProven && state.encSelf !== 'no') {
           // 22 Dec: Libre 2+ keeps one link; the ONE+ hangs up after each
@@ -2103,6 +2205,7 @@ export function createDexcomClient(initialHooks) {
         }
       } else {
         log('Pairing…')
+        pairingBegun = true
         // On an address the watch has bonded (bondedMacs: a mode change or
         // a new Sync of the same sensor), the bond step probes 3534 instead
         // of sending 07, which could only break a shared bond or go
@@ -2132,8 +2235,9 @@ export function createDexcomClient(initialHooks) {
               unretireMac(probeMac)
               quiet('unretired ' + probeMac)
               probeMac = ''
-              state = patchState({ mac: mac, oldOnly: '', oldOnlyAt: 0 })
+              patchState({ oldOnly: '', oldOnlyAt: 0 })
             }
+            rememberOwn(mac)
             state = patchState({ rejectedCode: '', keyRejected: '', slotRefused: '', bondLost: '' })
             quiet('key accepted, not yet owned')
           },
@@ -2304,7 +2408,9 @@ export function createDexcomClient(initialHooks) {
       patchState({ oldRefused: list.concat([probeMac]), oldOnly: '', oldOnlyAt: 0 })
       quiet('old sensor refused the code: ' + probeMac)
       probeMac = ''
-      schedule(MISS_BACKOFF_MAX_MS, OLD_ONLY_TEXT)
+      // Its broadcast time says nothing about the new sensor's.
+      saveAdvertPhase(-1)
+      schedule(QUICK_RETRY_MS, OLD_ONLY_TEXT)
       return
     }
     if (code === 'slot' && probeMac) {
@@ -2312,9 +2418,36 @@ export function createDexcomClient(initialHooks) {
       // is taken. Off the retired list; the slot pause follows.
       unretireMac(probeMac)
       quiet('unretired ' + probeMac + ' (slot)')
-      patchState({ mac: probeMac, oldOnly: '', oldOnlyAt: 0 })
+      patchState({ oldOnly: '', oldOnlyAt: 0 })
     }
     probeMac = ''
+    if (code === 'slot' && foundMs) rememberOwn(dropMac)
+    const unproven = !!foundMs && !foundWithKey && !ownSensor(s)
+    if (code === 'code' && unproven) {
+      // The code is wrong for this sensor. It may be right for another one
+      // near: look for that first (23 Dec: an expired sensor next to the new).
+      const t = notePairTry(dropMac, true)
+      const name = t.name || t.mac
+      quiet('code refused by ' + t.mac + ' ' + t.n + '/' + CODE_REFUSED_LIMIT)
+      saveAdvertPhase(-1)
+      if (t.n >= CODE_REFUSED_LIMIT && !pairTries().some((x) => !x.n)) {
+        patchState({ rejectedCode: String(s.code || '') })
+        pauseNow(s)
+        return
+      }
+      schedule(QUICK_RETRY_MS, name + ' refused the code\nLooking for the new sensor')
+      return
+    }
+    // An expired sensor may not answer at all. Not counted: a setup Zepp OS
+    // refused, and a pairing that stopped later (the phone, a lost link).
+    if (unproven && !sensorAnswered && (code === 'connect' || pairingBegun) && code !== 'stopped' && code !== 'nophone') {
+      const t = notePairTry(dropMac, false)
+      if (t.miss >= NO_ANSWER_LIMIT) {
+        quiet('no answer from ' + t.mac + ' ' + t.miss + ' times, looking for another sensor')
+        patchState({ pairAloneAt: 0 })
+        saveAdvertPhase(-1)
+      }
+    }
     if (code === 'code') {
       codeRejects++
       if (codeRejects >= CODE_REJECT_LIMIT) {
@@ -2377,18 +2510,34 @@ export function createDexcomClient(initialHooks) {
     }
     if (code === 'noadvert') {
       missStreak++
+      if (scanSawOther) {
+        const since = Number(getDexcomState().otherSince) || 0
+        if (!since) patchState({ otherSince: Date.now() })
+      }
+      if (scanSkipped && scanFull) {
+        // Nobody else in a full period: the skipped sensor gets its next turn
+        // at its own broadcast time.
+        quiet('no other sensor in range')
+        patchState({ pairAloneAt: Date.now(), pairTries: pairTries().map((x) => ({ ...x, miss: 0 })) })
+        rememberPhase(scanSkipped.at)
+        const refusedCode = pairTries().some((x) => x.n > 0)
+        schedule(nextAdvertDelay(), refusedCode ? 'Pairing code refused\nCheck the code, then Sync' : 'Sensor does not answer')
+        return
+      }
+      const near = Number(getDexcomState().otherSince) || 0
+      const note = near && Date.now() - near >= OTHER_NEAR_MS && ownSensor(s) ? OTHER_NEAR_TEXT : 'Sensor not seen'
       if (loadAdvertPhase() >= 0) {
         // Without a key the phase may be another sensor's (23 Dec: DX02ea's
         // time hid DX02b2 for 15 minutes): search a full period next.
         if (missStreak >= PHASE_MISS_LIMIT || !getDexcomState().keyHex) {
           saveAdvertPhase(-1)
-          schedule(QUICK_RETRY_MS, 'Sensor not seen')
+          schedule(QUICK_RETRY_MS, note)
           return
         }
-        schedule(nextAdvertDelay(), 'Sensor not seen')
+        schedule(nextAdvertDelay(), note)
         return
       }
-      schedule(Math.min(MISS_BACKOFF_MAX_MS, MISS_BACKOFF_MS * missStreak), 'Sensor not seen')
+      schedule(Math.min(MISS_BACKOFF_MAX_MS, MISS_BACKOFF_MS * missStreak), note)
       return
     }
     failStreak++
@@ -2684,7 +2833,7 @@ export function createDexcomClient(initialHooks) {
     },
     rescanApplied() {
       try {
-        patchState({ rejectedCode: '', keyRejected: '', slotRefused: '', bondLost: '', noData: 0, bondOk: '' })
+        patchState({ rejectedCode: '', keyRejected: '', slotRefused: '', bondLost: '', noData: 0, bondOk: '', pairTries: [], pairAloneAt: 0 })
         saveAdvertPhase(-1)
       } catch (e) {}
       codeRejects = 0

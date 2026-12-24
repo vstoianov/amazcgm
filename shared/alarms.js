@@ -1,11 +1,17 @@
 import { notify } from '@zos/notification'
 import { Vibrator, VIBRATOR_SCENE_CALL, VIBRATOR_SCENE_TIMER } from '@zos/sensor'
 import { create as createMedia, id as mediaId } from '@zos/media'
-import { getAlarms, getGlucoseUnit, clampAlarmDuration } from './session'
+import {
+  getAlarms,
+  getGlucoseUnit,
+  clampAlarmDuration,
+  loadAlarmState,
+  saveAlarmState
+} from './session'
+import { alarmDue, isAlarmZone } from './alarm-repeat'
 import { fmtGlucose, unitLabel } from './units'
 import { trace, flushTrace } from './trace'
 
-const ALARM_COOLDOWN_MS = 60000
 const MIN_ALARM_VOLUME = 85
 // 30 s of the alarm tone (mono, 32 kbps): one play covers any duration, so
 // the sound no longer depends on COMPLETE re-creating the player, which on
@@ -43,8 +49,6 @@ let cycleStartedAt = 0
 let cycleLenMs = 0
 let notStartedTicks = 0
 let savedVolume = -1
-let lastAlarmAt = 0
-let lastAlarmZone = 'ok'
 
 function safeTrace(msg) {
   try {
@@ -402,18 +406,22 @@ export function zoneForMmol(mmol) {
   return 'ok'
 }
 
+/**
+ * Call for every new reading, also one in range: alarms when glucose gets low
+ * or high, and again every `repeat` minutes while it stays there.
+ */
 export function postGlucoseAlarm(zone, mmol) {
-  if (zone !== 'hypo' && zone !== 'hyper') {
-    lastAlarmZone = 'ok'
+  const prev = loadAlarmState()
+  if (!isAlarmZone(zone)) {
+    if (prev.zone !== 'ok') saveAlarmState(alarmDue(prev, zone, 0, Date.now()).state)
     return
   }
-  const now = Date.now()
-  if (zone === lastAlarmZone && now - lastAlarmAt < ALARM_COOLDOWN_MS) return
-  lastAlarmZone = zone
-  lastAlarmAt = now
-
   const a = getAlarms()
   const cfg = zone === 'hypo' ? a.low : a.high
+  const next = alarmDue(prev, zone, cfg.repeat, Date.now())
+  saveAlarmState(next.state)
+  if (!next.due) return
+
   const durationSec = clampAlarmDuration(cfg.duration, 3)
   const durationMs = durationSec * 1000
   const unit = getGlucoseUnit()
@@ -428,7 +436,10 @@ export function postGlucoseAlarm(zone, mmol) {
       (sound ? 1 : 0) +
       ' dur=' +
       durationSec +
-      's'
+      's repeat=' +
+      (cfg.repeat ? cfg.repeat + 'm' : 'off') +
+      ' n=' +
+      next.state.n
   )
   try {
     flushTrace()

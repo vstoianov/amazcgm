@@ -10,7 +10,7 @@ export const mock = {
 }
 
 function empty() {
-  return { code: '', serial: '', keyHex: '', mac: '', activationMs: 0, lastSequence: 0, lastTxTime: 0, rejectedCode: '', keyRejected: '', slotRefused: '', bondLost: '', bondStale: '', staleTry: '', slot: 0, pendingKeys: null, signNonce: null, owned: false, pairGen: 0, noData: 0, autoPairMac: '', replaceMac: '', replaceAt: 0, replaceTried: '', keepTest: false, keyRefusedN: 0, refusedN: 0 }
+  return { code: '', serial: '', keyHex: '', mac: '', macOk: false, advName: '', pairTries: [], pairAloneAt: 0, otherSince: 0, activationMs: 0, lastSequence: 0, lastTxTime: 0, rejectedCode: '', keyRejected: '', slotRefused: '', bondLost: '', bondStale: '', staleTry: '', slot: 0, pendingKeys: null, signNonce: null, owned: false, pairGen: 0, noData: 0, autoPairMac: '', replaceMac: '', replaceAt: 0, replaceTried: '', keepTest: false, keyRefusedN: 0, refusedN: 0 }
 }
 mock.state = empty()
 
@@ -41,6 +41,7 @@ export function backfillHistory(points) {
 }
 export function clearDexcomPauses(byConnect) {
   if (!mock.state) return
+  mock.state = { ...mock.state, pairTries: [], pairAloneAt: 0, otherSince: 0 }
   if (byConnect && (mock.state.bondStale || mock.state.bondLost)) {
     mock.state = { ...mock.state, replaceMac: String(mock.state.bondStale || mock.state.mac || '').toLowerCase(), replaceAt: Date.now() }
   }
@@ -86,6 +87,9 @@ export function releaseWatchBond() {
 }
 export function getRetiredMacs() {
   return mock.retiredMacs.slice()
+}
+export function getProvenOldMacs() {
+  return (mock.provenOld || []).slice()
 }
 export function unretireMac(mac) {
   const m = String(mac || '').toLowerCase()

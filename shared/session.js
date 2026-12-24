@@ -38,6 +38,7 @@ import {
   getGlucoseUnit,
   setGlucoseUnit
 } from './settings'
+import { emptyAlarmState, isAlarmZone } from './alarm-repeat'
 
 export {
   HYPO_MMOL,
@@ -63,6 +64,8 @@ const DEXCOM_BOND_FILE = 'dexcomBond.json'
 const LIVE_FILE = 'libreLive.json'
 const SVC_FILE = 'libreSvc.json'
 const SVC_SIGNAL_FILE = 'svcSignal.txt'
+const ALARM_STATE_FILE = 'alarmState.json'
+const SVC_ALARM_FILE = 'svcAlarm.json'
 const DEX_RELAUNCH_FILE = 'dexRelaunch.json'
 const HISTORY_FILE = 'libreHistory.json'
 const CAL_FILE = 'libreCal.json'
@@ -413,11 +416,24 @@ function applyDexcomScan(incoming, raw) {
     // no longer applies. The old address is retired only on a new code: with
     // the same code it is the same sensor with a corrected serial, and
     // retiring it locked the watch out of the sensor it was meant to pair.
-    let oldMac = ''
-    try {
-      oldMac = getDexcomState().mac
-    } catch (e) {}
-    if (!prev || String(prev.code || '').trim() !== String(incoming.code || '').trim()) retireMac(oldMac)
+    // An address that had accepted the old code can't be the new sensor's: it
+    // is never probed either (provenOld).
+    const code = String(incoming.code || '').trim()
+    const oldCode = String((prev && prev.code) || '').trim()
+    if (!prev || oldCode !== code) {
+      let st = {}
+      try {
+        st = getDexcomState()
+      } catch (e) {}
+      const bond = getWatchBond()
+      const sameCode = bond && (!String(bond.code || '') || String(bond.code).trim() === oldCode)
+      retireMac(st.mac, st.macOk ? oldCode : '')
+      if (bond) retireMac(bond.mac, sameCode ? oldCode : String(bond.code).trim())
+      // Back to an earlier code: that sensor is the current one again.
+      readBondFile()
+        .provenOld.filter((x) => x.code === code)
+        .forEach((x) => unretireMac(x.mac))
+    }
     clearWatchBond()
     clearDexcomState()
     // A Libre phase is a 60 s slot, a Dexcom one a 5 min slot.
@@ -1070,6 +1086,7 @@ export function setUserStopped(on) {
   // The app-service reads the live file, not this store.
   ensureLiveState().stopped = !!on
   writeLiveFile()
+  if (on) saveAlarmState(emptyAlarmState())
 }
 
 export function getRelaunchId() {
@@ -1186,6 +1203,16 @@ function emptyDexcomState() {
     slot: 0,
     keyHex: '',
     mac: '',
+    // mac accepted the code (its key), with its advert name: the client talks
+    // only to this sensor. A mac without macOk is from an older build.
+    macOk: false,
+    advName: '',
+    // While pairing: [{ mac, name, n: code refusals, miss: unanswered }], and
+    // when a full scan last saw no other sensor.
+    pairTries: [],
+    pairAloneAt: 0,
+    // Own sensor unseen while another Dexcom sensor was, since when.
+    otherSince: 0,
     activationMs: 0,
     lastSequence: 0,
     lastTxTime: 0,
@@ -1290,6 +1317,9 @@ export function dexcomPauseOf(sensor) {
 export function clearDexcomPauses(byConnect) {
   try {
     let st = getDexcomState()
+    if ((st.pairTries && st.pairTries.length) || st.pairAloneAt || st.otherSince) {
+      st = saveDexcomState({ ...st, pairTries: [], pairAloneAt: 0, otherSince: 0 })
+    }
     if (byConnect && (st.bondStale || st.bondLost)) {
       const m = String(st.bondStale || st.mac || '').trim().toLowerCase()
       if (m) st = saveDexcomState({ ...st, replaceMac: m, replaceAt: Date.now() })
@@ -1368,7 +1398,7 @@ export function clearDexcomState() {
  */
 function readBondFile() {
   const raw = readTextFile(DEXCOM_BOND_FILE)
-  if (!raw) return { bond: null, retiredMacs: [], bondedMacs: [] }
+  if (!raw) return { bond: null, retiredMacs: [], bondedMacs: [], provenOld: [] }
   try {
     const o = JSON.parse(raw) || {}
     // An earlier layout held the record itself.
@@ -1377,16 +1407,18 @@ function readBondFile() {
     const retiredMacs = Array.isArray(o.retiredMacs) ? o.retiredMacs.map(String) : []
     // Files from before bondedMacs: the record's own address was bonded.
     const bondedMacs = Array.isArray(o.bondedMacs) ? o.bondedMacs.map(String) : good ? [String(good.mac).toLowerCase()] : []
-    return { bond: good, retiredMacs: retiredMacs, bondedMacs: bondedMacs }
+    // Retired addresses that had accepted a code: [{ mac, code }].
+    const provenOld = Array.isArray(o.provenOld) ? o.provenOld.filter((x) => x && x.mac) : []
+    return { bond: good, retiredMacs: retiredMacs, bondedMacs: bondedMacs, provenOld: provenOld }
   } catch (e) {
-    return { bond: null, retiredMacs: [], bondedMacs: [] }
+    return { bond: null, retiredMacs: [], bondedMacs: [], provenOld: [] }
   }
 }
 
 function writeBondFile(file) {
   writeTextFile(
     DEXCOM_BOND_FILE,
-    JSON.stringify({ bond: file.bond || null, retiredMacs: file.retiredMacs || [], bondedMacs: file.bondedMacs || [] })
+    JSON.stringify({ bond: file.bond || null, retiredMacs: file.retiredMacs || [], bondedMacs: file.bondedMacs || [], provenOld: file.provenOld || [] })
   )
 }
 
@@ -1481,16 +1513,24 @@ export function getRetiredMacs() {
   return readBondFile().retiredMacs
 }
 
-function retireMac(mac) {
+/** Retired addresses that had accepted an earlier code: old sensors for sure. */
+export function getProvenOldMacs() {
+  return readBondFile().provenOld.map((x) => String(x.mac).toLowerCase())
+}
+
+/** code: the one this address had accepted, '' when that is not known. */
+function retireMac(mac, code) {
   const m = String(mac || '').trim().toLowerCase()
   if (!m) return
   const file = readBondFile()
   const list = file.retiredMacs.filter((x) => String(x).toLowerCase() !== m)
   list.push(m)
-  writeBondFile({ ...file, retiredMacs: list.slice(-RETIRED_MAX) })
+  const proven = file.provenOld.filter((x) => code ? String(x.mac).toLowerCase() !== m : true)
+  if (code) proven.push({ mac: m, code: String(code) })
+  writeBondFile({ ...file, retiredMacs: list.slice(-RETIRED_MAX), provenOld: proven.slice(-RETIRED_MAX) })
 }
 
-const RETIRED_MAX = 3
+const RETIRED_MAX = 6
 
 /** The retired address turned out to be the current sensor (it paired). */
 export function unretireMac(mac) {
@@ -1498,7 +1538,10 @@ export function unretireMac(mac) {
   if (!m) return
   const file = readBondFile()
   const list = file.retiredMacs.filter((x) => String(x).toLowerCase() !== m)
-  if (list.length !== file.retiredMacs.length) writeBondFile({ ...file, retiredMacs: list })
+  const proven = file.provenOld.filter((x) => String(x.mac).toLowerCase() !== m)
+  if (list.length !== file.retiredMacs.length || proven.length !== file.provenOld.length) {
+    writeBondFile({ ...file, retiredMacs: list, provenOld: proven })
+  }
 }
 
 /**
@@ -1553,6 +1596,47 @@ export function saveSvcSignalAt(at) {
 
 export function loadSvcSignalAt() {
   return positiveMs(readTextFile(SVC_SIGNAL_FILE))
+}
+
+function readAlarmFile(path) {
+  try {
+    const o = JSON.parse(readTextFile(path))
+    if (!o || typeof o !== 'object') return null
+    return {
+      zone: isAlarmZone(o.zone) ? o.zone : 'ok',
+      last: isAlarmZone(o.last) ? o.last : 'ok',
+      at: positiveMs(o.at),
+      seenAt: positiveMs(o.seenAt),
+      n: positiveMs(o.n)
+    }
+  } catch (e) {
+    return null
+  }
+}
+
+let alarmState = null
+
+/**
+ * The low or high alarm that is running (see alarm-repeat.js). In a file, so
+ * a page that Zepp OS closes and reopens keeps the repeat time. Written by
+ * the page only. The copy in memory covers a failed read or write.
+ */
+export function loadAlarmState() {
+  return readAlarmFile(ALARM_STATE_FILE) || alarmState || emptyAlarmState()
+}
+
+export function saveAlarmState(state) {
+  alarmState = state
+  writeTextFile(ALARM_STATE_FILE, JSON.stringify(state))
+}
+
+/** The service's own last low or high notice. Written by the service only. */
+export function saveSvcAlarm(zone, at) {
+  writeTextFile(SVC_ALARM_FILE, JSON.stringify({ zone: zone, at: positiveMs(at) }))
+}
+
+export function loadSvcAlarm() {
+  return readAlarmFile(SVC_ALARM_FILE) || { zone: 'ok', at: 0 }
 }
 
 /**

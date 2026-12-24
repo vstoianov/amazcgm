@@ -11,6 +11,9 @@ import {
   loadSvcSignalAt,
   saveSvcSignalAt,
   loadDexRelaunchAt,
+  loadAlarmState,
+  loadSvcAlarm,
+  saveSvcAlarm,
   dexcomPauseOf
 } from '../shared/session'
 import { isDexcomSensor, readingIntervalMs, staleAfterMs } from '../shared/sensor-config'
@@ -24,6 +27,7 @@ import {
   dexSignalDue,
   DEX_SIGNAL_COOLDOWN_MS
 } from '../shared/relaunch-timing'
+import { serviceAlarmDue } from '../shared/alarm-repeat'
 import { trace } from '../shared/trace'
 import { fmtGlucose, unitLabel } from '../shared/units'
 
@@ -85,6 +89,14 @@ function postGlucose(zone, mmol) {
   post('AmazCGM', zone === 'hypo' ? 'Low glucose ' + text : 'High glucose ' + text, 5)
 }
 
+/** A low or high the page has not alarmed for (see serviceAlarmDue). */
+function glucoseNoticeDue(zone, now, intervalMs) {
+  if (zone === 'ok') return false
+  const a = getAlarms()
+  const cfg = zone === 'hypo' ? a.low : a.high
+  return serviceAlarmDue(loadAlarmState(), loadSvcAlarm(), zone, cfg.repeat, now, intervalMs)
+}
+
 function postSignal(content) {
   const m = alarmApi()
   if (m && m.postSignalAlarm) {
@@ -109,6 +121,7 @@ function serviceTiming() {
     dex: dex,
     stale: stale,
     relaunch: dex ? interval * 2 : 120000,
+    interval: interval,
     signal: Math.max(20 * 60 * 1000, stale + interval)
   }
 }
@@ -156,7 +169,6 @@ AppService({
   state: {
     timeSensor: null,
     staleNoted: false,
-    alertZone: 'ok',
     startedAt: 0,
     lastRelaunchAt: 0,
     lastTraceAt: 0,
@@ -175,7 +187,6 @@ AppService({
     this.state.staleNoted = false
     this.state.rejectNoted = false
     this.state.stuckNoted = false
-    this.state.alertZone = 'ok'
     this.state.startedAt = Date.now()
     this.state.lastRelaunchAt = 0
     this.state.lastTraceAt = 0
@@ -296,13 +307,15 @@ AppService({
       if (
         !silent &&
         !uiFresh &&
-        zone !== 'ok' &&
-        zone !== this.state.alertZone &&
-        age < limits.stale
+        age < limits.stale &&
+        glucoseNoticeDue(zone, now, limits.interval)
       ) {
+        saveSvcAlarm(zone, now)
+        try {
+          trace('svc alarm ' + zone + ' (missed by the app)')
+        } catch (e) {}
         postGlucose(zone, mmol)
       }
-      this.state.alertZone = zone
       // The OS destroys this service ~60s after start (svc onDestroy in traces),
       // so the first per-minute tick must be allowed to act.
       const grace = now - (this.state.startedAt || 0) < SVC_GRACE_MS

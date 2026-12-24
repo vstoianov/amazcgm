@@ -115,6 +115,19 @@ check('signal time survives the alive write', session.loadSvcSignalAt() === 1234
 check('alarm duration 15 s is kept', session.setAlarms({ low: { duration: 15 } }).low.duration === 15)
 check('alarm duration over 30 s is clamped', session.setAlarms({ low: { duration: 45 } }).low.duration === 30)
 check('alarm duration 0 is clamped to 1', session.setAlarms({ high: { duration: 0 } }).high.duration === 1)
+// Settings saved before the repeat option existed get the defaults.
+{
+  const { files } = await import('./dexcom/test-mocks/zos.mjs')
+  const before = files.get('libreSettings.json')
+  files.set('libreSettings.json', JSON.stringify({ alarms: { low: { mmol: 4.2, sound: false, duration: 7 }, high: { mmol: 11, sound: true, duration: 5 } }, chartWindow: 1, unit: 'mmol' }))
+  const fresh = await import('./settings.js?old')
+  const a = fresh.getAlarms()
+  check('old settings: repeat 15 / 60', a.low.repeat === 15 && a.high.repeat === 60)
+  const b = fresh.setAlarms({ low: { repeat: 0 } })
+  check('Off is saved, the rest is untouched', fresh.getAlarms().low.repeat === 0 && b.low.mmol === 4.2 && b.low.sound === false && b.low.duration === 7 && b.high.repeat === 60 && fresh.getChartWindow() === 1)
+  if (before == null) files.delete('libreSettings.json')
+  else files.set('libreSettings.json', before)
+}
 check('clamp rounds', session.clampAlarmDuration(7.4) === 7)
 const ups = []
 for (let d = 1; d < 30; d = session.stepAlarmDurationSec(d, 1)) ups.push(d)
@@ -178,6 +191,34 @@ check('an old 12 s value steps to 15 and 10', session.stepAlarmDurationSec(12, 1
   check('bond of another code: no pause', session.dexcomPauseOf({ ...dex, code: '5678' }) === '')
   session.clearWatchBond()
   session.clearDexcomState()
+}
+
+// 23 Dec: a new code retires every address of the old sensor. One that had
+// accepted the old code is never probed; going back to its code frees it.
+{
+  const scan = (code) => session.applyScanJson(JSON.stringify({ schema: '1', sensorType: '769', code: code, serial: '', mode: 'coexistence' }))
+  const A = 'aa:00:00:00:00:01'
+  const B = 'bb:00:00:00:00:02'
+  scan('1111')
+  session.saveWatchBond({ mac: A, code: '1111', keyHex: '11'.repeat(16), at: 1 })
+  session.saveDexcomState({ ...session.getDexcomState(), code: '1111', mac: B })
+  scan('2222')
+  const old = session.getRetiredMacs()
+  check('new code: bond and stored address retired', old.includes(A) && old.includes(B))
+  check('only the one that accepted the code is proven', session.getProvenOldMacs().join() === A)
+  check('new code: state and bond record cleared', !session.getWatchBond() && !session.getDexcomState().mac)
+  session.saveDexcomState({ ...session.getDexcomState(), code: '2222', mac: B, macOk: true })
+  scan('1111')
+  check('back to the old code: its sensor is free again', !session.getRetiredMacs().includes(A) && !session.getProvenOldMacs().includes(A))
+  check('macOk proves an address too', session.getProvenOldMacs().join() === B)
+  for (let i = 0; i < 8; i++) {
+    session.saveDexcomState({ ...session.getDexcomState(), mac: 'cc:00:00:00:00:0' + i })
+    scan('300' + i)
+  }
+  check('six old addresses kept', session.getRetiredMacs().length === 6)
+  session.saveDexcomState({ ...session.getDexcomState(), pairTries: [{ mac: A, n: 2, miss: 0 }], pairAloneAt: 5 })
+  session.clearDexcomPauses(true)
+  check('Connect clears the pairing notes', !session.getDexcomState().pairTries.length && !session.getDexcomState().pairAloneAt)
 }
 
 // 23 Dec (Active 3 Premium): a refused setup was saved as an old bond.

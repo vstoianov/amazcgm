@@ -216,9 +216,10 @@ check('failure tears the link down', !t.ble.connected && t.events.awake[t.events
 check('quick retry planned', t.client.retryDueAt() > Date.now() && t.client.retryDueAt() < Date.now() + 20000)
 t.client.stop()
 
-// 6. Wrong pairing code three times: pairing pauses until a new scan.
+// 6. Wrong pairing code three times, no other sensor in range (a full scan
+// just said so; old-sensor.test.mjs has that part): pauses until a new scan.
 mock.phase = -1
-mock.state = { code: '', serial: '' }
+mock.state = { code: '9999', serial: '', slot: 3, pairGen: 2, pairAloneAt: Date.now() }
 t = await setup('9999', { code: '1234', egv: makeEgv({ txTime: 100, seq: 1, age: 1, glucose: 90 }) })
 t.client.connect()
 for (let i = 0; i < 3; i++) await advertiseAndSettle(t)

@@ -131,3 +131,13 @@ export function create() {
   media.players.push(p)
   return p
 }
+// app-service/sensor.js: exit and the system alarm.
+export const service = { exits: 0, alarms: [] }
+export function exit() {
+  service.exits++
+}
+export function set(opts) {
+  service.alarms.push(opts)
+  return service.alarms.length
+}
+export function cancel() {}
