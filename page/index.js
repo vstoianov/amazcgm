@@ -167,7 +167,7 @@ import {
   loadDexRelaunchAt,
   saveDexRelaunchAt
 } from '../shared/session'
-import { relaunchDelayS, UNKNOWN_PHASE_RELAUNCH_S } from '../shared/relaunch-timing'
+import { relaunchChainS, svcSeenAlive, svcBlankRestart } from '../shared/relaunch-timing'
 import {
   zoneForMmol,
   postGlucoseAlarm,
@@ -288,7 +288,8 @@ const SYNC_ERROR_TEXT = {
 }
 const UI_ALIVE_MS = 60 * 1000
 const SVC_ALIVE_TRACE_MS = 5 * 60 * 1000
-const SVC_ALIVE_MS = 5 * 60 * 1000
+const SVC_SILENT_MS = 70 * 1000
+const SVC_START_EVERY_MS = 2 * 60 * 1000
 const SVC_DEAD_RESTART_MS = 10 * 60 * 1000
 const SVC_RESTART_EVERY_MS = 15 * 60 * 1000
 const SELF_RELAUNCH_DELAY_S = 180
@@ -625,6 +626,15 @@ Page(
           (bootLive && bootLive.appClosedAt) || 0
         )
       } catch (e) {}
+      // Alarms of the last close that did not open the app: traced in build().
+      this.bootAlarmNote = ''
+      try {
+        const late = loadDexRelaunchAt() ? Math.round((Date.now() - loadDexRelaunchAt()) / 1000) : 0
+        if (late > 20) {
+          const left = getAllAlarms()
+          this.bootAlarmNote = 'relaunch alarm missed: due ' + late + 's ago, ' + ((left && left.length) || 0) + ' left'
+        }
+      } catch (e) {}
       this.clearRelaunchTimer()
       // The page is open: a Dexcom relaunch alarm from the last close is
       // cancelled above, so the service no longer waits for it.
@@ -727,6 +737,7 @@ Page(
           (fresh ? 'launch fresh' : 'launch relaunch') +
             (fromSvc ? ' svc' : fromSelf ? ' self' : fromDex ? ' dex' : '')
         )
+        if (this.bootAlarmNote) trace(this.bootAlarmNote)
         if (fresh) traceVersions()
         if (fresh) {
           const now = Date.now()
@@ -3331,7 +3342,9 @@ Page(
      * read only at its advert, once every 5 minutes. 11 Dec: the service had
      * been closed too (06:38, 08:06), nothing reopened the app, and no
      * reading came for 48 minutes and 3 h 39 min. The page's own alarm opens
-     * it 15 s before the next advert, whatever happened to the service.
+     * it 15 s before the next advert, whatever happened to the service. Zepp
+     * OS ignores some alarms, so one is set for each advert of the next hour.
+     * Opening the app cancels them (onInit), and so does Disconnect.
      */
     armDexRelaunchAlarm() {
       if (!getSessionWanted()) return
@@ -3341,27 +3354,37 @@ Page(
       try {
         phase = loadAdvertPhase()
       } catch (e) {}
-      let delay = relaunchDelayS(now, phase)
-      const known = delay >= 0
-      if (!known) delay = UNKNOWN_PHASE_RELAUNCH_S
-      try {
-        const id = alarmSet({ url: 'page/index', delay: delay, param: 'dex' })
-        if (id && Number(id) > 0) {
-          const n = Number(id)
-          this.relaunchAlarmId = n
-          this.relaunchArmedAt = now
-          setRelaunchAlarmId(n)
-          const list = getRelaunchAlarmIds()
-          if (list.indexOf(n) < 0) list.push(n)
-          setRelaunchAlarmIds(list)
-        }
-        saveDexRelaunchAt(now + delay * 1000)
-        trace('dex relaunch alarm in ' + delay + 's' + (known ? '' : ' (phase unknown)'))
-      } catch (e) {
+      const delays = relaunchChainS(now, phase)
+      const ids = []
+      let last = 0
+      let why = ''
+      for (let i = 0; i < delays.length; i++) {
+        let n = 0
         try {
-          trace('dex relaunch alarm failed ' + (e && e.message ? e.message : e))
-        } catch (e2) {}
+          n = Number(alarmSet({ url: 'page/index', delay: delays[i], param: 'dex' }))
+        } catch (e) {
+          why = ' ' + (e && e.message ? e.message : e)
+        }
+        // Refused: keep the ones already set.
+        if (!(n > 0)) break
+        ids.push(n)
+        last = delays[i]
       }
+      try {
+        if (!ids.length) {
+          trace('dex relaunch alarm failed' + why)
+          return
+        }
+        this.relaunchAlarmId = ids[0]
+        this.relaunchArmedAt = now
+        setRelaunchAlarmId(ids[0])
+        setRelaunchAlarmIds(ids)
+        saveDexRelaunchAt(now + delays[0] * 1000, now + last * 1000)
+        trace(
+          'dex relaunch alarms in ' + delays[0] + 's, then every 5 min (' + ids.length + ')' +
+            (phase >= 0 ? '' : ' (phase unknown)')
+        )
+      } catch (e) {}
     },
 
     armSelfRelaunchAlarm() {
@@ -3420,6 +3443,23 @@ Page(
       this.updateStatusDot()
     },
 
+    /**
+     * Zepp OS often closes the service within a second of an app start, and
+     * it stayed off for 10 minutes and more (26 Dec). It writes its time once
+     * a minute; silent for longer and not running: start it again.
+     */
+    restartDeadService(now, seenAt) {
+      if (!getSessionWanted()) return
+      if (seenAt && now - seenAt < SVC_SILENT_MS) return
+      if (now - (this.lastSvcStartAt || 0) < SVC_START_EVERY_MS) return
+      if (isSensorServiceRunning()) return
+      this.lastSvcStartAt = now
+      try {
+        trace('svc not running, start (silent ' + (seenAt ? Math.round((now - seenAt) / 1000) : -1) + 's)')
+      } catch (e) {}
+      startSensorService().catch(() => {})
+    },
+
     checkServiceAlive() {
       try {
         const now = Date.now()
@@ -3431,10 +3471,12 @@ Page(
         } catch (e2) {}
         if (svcAt) {
           this.lastSvcSeenAt = svcAt
+          this.lastSvcBlank = false
           if (g) g.svcSeenAt = svcAt
         }
         const seenAt = svcAt || this.lastSvcSeenAt || (g && g.svcSeenAt) || 0
-        const dead = !svcAt || !(seenAt && now - seenAt < SVC_ALIVE_MS)
+        const dead = !svcSeenAlive(now, seenAt)
+        this.restartDeadService(now, seenAt)
         if (dead) {
           this.armSelfRelaunchAlarm()
         } else if (this.relaunchAlarmId) {
@@ -3452,9 +3494,9 @@ Page(
           trace('svc alive? (blank file)')
           const blankAgain = !!this.lastSvcBlank
           this.lastSvcBlank = true
-          if (running && !blankAgain) {
+          if (!svcBlankRestart(now, seenAt, running, blankAgain)) {
             try {
-              trace('svc blank (run=1) ignored')
+              trace('svc blank (run=' + flag + ') ignored')
             } catch (e4) {}
           } else if (
             getSessionWanted() &&
@@ -3480,7 +3522,6 @@ Page(
               )
           }
         } else {
-          this.lastSvcBlank = false
           let scanText = ''
           try {
             const stats =
@@ -3583,6 +3624,7 @@ Page(
 
     resumeSession() {
       this.setRelaunch(true)
+      this.lastSvcStartAt = Date.now()
       this.startPageClient()
       startSensorService().catch(() => {})
     },

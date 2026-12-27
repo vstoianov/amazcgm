@@ -50,6 +50,50 @@ alarms.postGlucoseAlarm('hypo', 3.1)
 mock.timers.tick(2000)
 check('its notice does not silence the app', glucoseNotes() === 3 && sounds() === before + 1)
 
+// 26 Dec, Bip Max: the page closed, its alarm was ignored and the service
+// waited for a reading 10 minutes old. ONE+ phase 177 s: hh:m2:57.
+{
+  const PERIOD = 5 * MIN
+  session.applyScanJson(JSON.stringify({ sensorType: 769, code: '1234', serial: '', mode: 'coexist' }))
+  session.setSessionWanted(true)
+  session.saveAdvertPhase(177000)
+  const toTick = () => {
+    // The next full minute 57 s before a broadcast.
+    const at = Math.ceil((Date.now() - 2 * MIN) / PERIOD) * PERIOD + 2 * MIN
+    mock.timers.tick(at - Date.now())
+  }
+  toTick()
+  reading(9)
+  session.saveUiAliveAt()
+  session.markPageClosed()
+  session.saveDexRelaunchAt(Date.now() + 1000, Date.now() + 8 * MIN)
+  const opened = () => zos.service.alarms.length
+  const from = opened()
+  const minute = () => {
+    app.state.startedAt = 1
+    app.checkReading(false, 'time')
+    mock.timers.tick(MIN)
+  }
+  for (let i = 0; i < 9; i++) minute()
+  check('closed app: the service leaves it to the running alarms', opened() === from)
+  for (let i = 0; i < 5; i++) minute()
+  check('alarms over: the service opens the app once per broadcast', opened() === from + 1)
+  session.setUserStopped(true)
+  for (let i = 0; i < 6; i++) minute()
+  check('never after Disconnect', opened() === from + 1)
+  session.setUserStopped(false)
+
+  // Without a chain, a reading under 10 minutes old no longer holds it back.
+  toTick()
+  session.setSessionWanted(true)
+  reading(9)
+  session.markPageClosed()
+  session.saveDexRelaunchAt(0)
+  const n0 = opened()
+  for (let i = 0; i < 6; i++) minute()
+  check('reopens at the first broadcast after the close', opened() === n0 + 1)
+}
+
 // Back in range, then Disconnect.
 alarms.postGlucoseAlarm('ok', 5)
 check('in range ends the alarm', session.loadAlarmState().zone === 'ok')

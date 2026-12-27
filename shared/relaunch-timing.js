@@ -56,6 +56,26 @@ export function relaunchDelayS(now, phase, period = DEX_PERIOD_MS, leadMs = RELA
   return Math.round(ms / 1000)
 }
 
+/** Alarms set when the page closes: one before each advert of the next hour. */
+export const RELAUNCH_CHAIN_N = 12
+
+/**
+ * Alarm delays in seconds for the next `count` adverts. One alarm was not
+ * enough: Zepp OS ignored about 1 in 4 (26 Dec: due 18:12:40 and 18:42:42,
+ * the app stayed closed for 20 and 6 minutes). Unknown phase: after a
+ * minute, then once per period.
+ */
+export function relaunchChainS(now, phase, count = RELAUNCH_CHAIN_N, period = DEX_PERIOD_MS) {
+  const known = relaunchDelayS(now, phase, period)
+  const first = known >= 0 ? known : UNKNOWN_PHASE_RELAUNCH_S
+  // A first alarm cut short opens late; the others are timed from its advert.
+  const advert = known >= 0 ? Number(now) + first * 1000 + nextBroadcastIn(Number(now) + first * 1000, phase, period) : 0
+  const base = known >= 0 ? (advert - RELAUNCH_LEAD_MS - Number(now)) / 1000 : first
+  const out = [first]
+  for (let i = 1; i < count; i++) out.push(Math.round(base + (i * period) / 1000))
+  return out
+}
+
 /**
  * The service's relaunch delay in seconds, only from the one per-minute tick
  * that falls 18–80 s before the advert; -1 on every other tick or when the
@@ -71,8 +91,10 @@ export function serviceRelaunchDelayS(now, phase, period = DEX_PERIOD_MS) {
  * The page's minute tick may start the scan when the advert is no more than
  * this beyond one minute away: the next tick would come less than this
  * before it. Ticks fire at hh:mm:00.2–01.0, the scan starts ~0.1 s after.
+ * It was 1 s: with a phase stored 4 s late the scan began after the advert
+ * (26 Dec, 19:03:00).
  */
-export const TICK_MIN_LEAD_MS = 1000
+export const TICK_MIN_LEAD_MS = 10000
 /** A planned wake this far past the advert is still for that advert. */
 const TICK_DUE_SLACK_MS = 5000
 
@@ -92,6 +114,44 @@ export function tickStartDue(now, phase, dueAt, period = DEX_PERIOD_MS) {
   const due = Number(dueAt)
   if (!Number.isFinite(due) || due <= 0) return false
   return due - Number(now) <= d + TICK_DUE_SLACK_MS
+}
+
+/** A broadcast heard this much late is still the same broadcast (weak signal). */
+const PHASE_LATE_MS = 8000
+/** ... and moves the stored phase by no more than this, for a slow clock drift. */
+const PHASE_CREEP_MS = 1000
+
+/**
+ * The phase to store for an advert heard at `at`. Under a weak signal the
+ * first packet heard can be seconds into the ~6.5 s broadcast (26 Dec: 4.4 s),
+ * and the next scan would start too late. An earlier one is taken as it is.
+ */
+export function heardPhase(at, stored, period = DEX_PERIOD_MS) {
+  const heard = ((Number(at) % period) + period) % period
+  if (!validPhase(stored, period)) return heard
+  const late = (heard - Number(stored) + period) % period
+  if (late <= PHASE_CREEP_MS || late > PHASE_LATE_MS) return heard
+  return (Number(stored) + PHASE_CREEP_MS) % period
+}
+
+/** The service writes its time once a minute; seen this recently it is alive. */
+export const SVC_ALIVE_MS = 5 * 60 * 1000
+
+/** True when the service was seen in the last 5 minutes. */
+export function svcSeenAlive(now, seenAt) {
+  const seen = Number(seenAt)
+  return seen > 0 && Number(now) - seen < SVC_ALIVE_MS
+}
+
+/**
+ * The service's file read back empty: restart it? A read during its once a
+ * minute write is empty too, so not while it was seen a moment ago (26 Dec:
+ * a healthy service was restarted in the middle of a sensor connection).
+ * Not seen lately: one empty read is ignored while Zepp OS says it runs.
+ */
+export function svcBlankRestart(now, seenAt, running, blankAgain) {
+  if (svcSeenAlive(now, seenAt)) return false
+  return !running || !!blankAgain
 }
 
 /** True when a relaunch alarm is due within the next ms (or fired in the last 60 s). */

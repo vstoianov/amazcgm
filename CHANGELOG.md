@@ -2,6 +2,10 @@
 
 All notable changes to AmazCGM are listed here. The newest version is at the top.
 
+## 1.9.13
+- Dexcom ONE+: the watch keeps trying to reopen the app when Zepp OS closes it, so readings no longer stop until you open it.
+- Dexcom ONE+: fewer missed readings with a weak signal.
+
 ## 1.9.11
 - **Dexcom ONE+ needs only the Zepp app.** Enter the pairing code in the AmazCGM settings; no other phone app.
 - Dexcom ONE+: fewer missed readings.

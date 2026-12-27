@@ -11,6 +11,7 @@ import {
   loadSvcSignalAt,
   saveSvcSignalAt,
   loadDexRelaunchAt,
+  loadDexRelaunchUntil,
   loadAlarmState,
   loadSvcAlarm,
   saveSvcAlarm,
@@ -410,10 +411,15 @@ AppService({
         this.state.pauseNoted = ''
       }
       let relaunchedNow = false
-      if (!uiDead || age <= limits.relaunch) {
+      // Dexcom: a closed page is reason enough. Waiting for a reading 10 min
+      // old skipped the 18:17 broadcast, and the service was gone before the
+      // next (26 Dec). While the page's own alarms run, they do it.
+      const chained = limits.dex && relaunchPending(now, loadDexRelaunchUntil(), 24 * 60 * 60 * 1000)
+      if (!uiDead || (!limits.dex && age <= limits.relaunch)) {
         this.state.lastRelaunchAt = 0
       } else if (
         !paused &&
+        !chained &&
         !silent &&
         !grace &&
         uiDeadConfirmed &&
@@ -422,9 +428,7 @@ AppService({
       ) {
         let delay = 2
         if (dexTimed) {
-          delay = relaunchPending(now, loadDexRelaunchAt(), DEX_PERIOD_MS)
-            ? -1
-            : serviceRelaunchDelayS(now, live.advertPhase, DEX_PERIOD_MS)
+          delay = serviceRelaunchDelayS(now, live.advertPhase, DEX_PERIOD_MS)
         }
         if (delay >= 0) {
           this.state.lastRelaunchAt = now

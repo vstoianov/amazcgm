@@ -41,7 +41,7 @@ import {
 } from './session'
 import { DEXCOM_MODE, autoPairAllowed, dexcomMode, dexcomPauseIn, dexcomSlot, isDexcomSensor, SENSOR_TYPE, staleAfterMs } from './sensor-config'
 import { getPause, pauseStats, setPause } from './dexcom/p256.js'
-import { nextBroadcastIn, tickStartDue } from './relaunch-timing'
+import { heardPhase, nextBroadcastIn, tickStartDue } from './relaunch-timing'
 import {
   algorithmStateText,
   bytesToHex,
@@ -111,18 +111,27 @@ const LINK_SETTLE_MS = 300
 // link is still up. After the link dies Zepp OS no longer finds it (21:07:58).
 const PREPARE_GIVE_UP_MS = 5000
 // An early-drop retry connects by address, without a scan: one packet from
-// the sensor is enough instead of two. Scans again after misses in a row.
-const DIRECT_CONNECT_MS = 2000
-const DIRECT_MISS_LIMIT = 2
+// the sensor is enough instead of two. A miss scans for the rest of that
+// broadcast only: until 1.9.12 two misses in a row switched it off until the
+// app restarted, and the slower scans lost broadcasts (Bip Max, 26 Dec).
+// 6 s, the rest of the broadcast: 3 of 6 gave up after 2 s, and the scan that
+// followed heard nothing in any of them (Bip Max, 26 Dec).
+const DIRECT_CONNECT_MS = 6000
+const DIRECT_MISS_LIMIT = 1
 // Keep-alive test: how long the link may be held to see when the sensor drops it.
 const KEEP_TEST_MS = 120000
 // Stored-key link the sensor drops at once (build ok, link down ~190 ms after
 // connected, no prepare: 3 of 8 broadcasts on a Bip Max, 22 Dec). The link
 // was probably never established, so the sensor should still be advertising
 // (~6.5 s per broadcast): scan and connect again in the same broadcast.
-const DROP_RETRY_LIMIT = 5
+const DROP_RETRY_LIMIT = 8
 const DROP_RETRY_WINDOW_MS = 8000
 const DROP_SCAN_MS = 8000
+// Devices counted per scan for the "no advert" line.
+const HEARD_MAX = 99
+// A setup without an answer takes 5 s to give up: one more try may still
+// reach the sensor until this long after it was found.
+const SILENT_RETRY_WINDOW_MS = 10000
 // Broadcasts in a row missed that way before the user gets a hint. Not a
 // stuck Bluetooth: the same watch read again later without a restart.
 const DROP_HINT_LIMIT = 6
@@ -152,7 +161,7 @@ const KEY_REFUSED_TEXT = 'Sensor found · watch Bluetooth refused the link'
 const KEY_REFUSED_STUCK_TEXT = 'Watch Bluetooth is blocked\nRestart the watch, again if needed'
 const SETTING_UP_TEXT = 'Sensor found, setting up…'
 /** Scan window when the advert phase is known, and when it is not. */
-const SCAN_KNOWN_MS = 75000
+const SCAN_KNOWN_MS = 90000
 const SCAN_UNKNOWN_MS = PERIOD_MS + 30000
 /** Known-phase misses before the phase is dropped and a full window is used. */
 const PHASE_MISS_LIMIT = 3
@@ -1036,6 +1045,8 @@ export function createDexcomClient(initialHooks) {
       retired = (getRetiredMacs() || []).filter((m) => !(storedMac && macMatches(m, storedMac)))
     } catch (e) {}
     let retiredSeen = null
+    const heardMacs = new Set()
+    let heardBest = null
     // A retired address may be the current sensor, retired by a Sync. Its
     // first sighting saves a mark; a sighting 4+ minutes later with nothing
     // else matched in between tries it. The mark is saved at once and kept
@@ -1062,6 +1073,9 @@ export function createDexcomClient(initialHooks) {
         scanSettle = null
         endScan()
         if (err && err.code === 'noadvert') {
+          // Nothing heard at all: the watch's scan; others heard: the sensor
+          // is out of reach. For the log only, not for the screen.
+          err.heard = ' (heard ' + heardMacs.size + (heardMacs.size ? ', best ' + (heardBest == null ? '?' : heardBest) : '') + ')'
           if (retiredSeen) err.message = 'no advert (old=1)'
         } else if (!err && !(device && device.retiredProbe) && getDexcomState().oldOnly) {
           // A real match: the mark is moot. A probe keeps it until it pairs.
@@ -1078,6 +1092,9 @@ export function createDexcomClient(initialHooks) {
       scanCount++
       const onDevice = (device) => {
         if (done || !alive(gen)) return
+        if (device && heardMacs.size < HEARD_MAX) heardMacs.add(device.dev_addr)
+        const level = Number(device && (device.rssi != null ? device.rssi : device.RSSI))
+        if (level < 0 && (heardBest == null || level > heardBest)) heardBest = level
         if (own) {
           if (isOwn(device)) {
             finish(null, device)
@@ -1387,7 +1404,9 @@ export function createDexcomClient(initialHooks) {
           } catch (e) {}
           if (freed) quiet('instance freed')
           else freeOrphans('give-up', profileNames([profile.profile]), [profile.id, 0, 1], true)
-          finish(flowError('gatt', 'No Bluetooth setup reply'))
+          const silent = flowError('gatt', 'No Bluetooth setup reply')
+          silent.setupSilent = !buildFalse
+          finish(silent)
         })
       }
       timer = later(20000, () => finish(flowError('gatt', 'GATT timeout')))
@@ -1510,9 +1529,8 @@ export function createDexcomClient(initialHooks) {
   // ---- timing ------------------------------------------------------------
 
   function rememberPhase(at) {
-    const phase = ((Number(at) % PERIOD_MS) + PERIOD_MS) % PERIOD_MS
     try {
-      saveAdvertPhase(phase)
+      saveAdvertPhase(heardPhase(at, loadAdvertPhase(), PERIOD_MS))
     } catch (e) {}
   }
 
@@ -2399,7 +2417,12 @@ export function createDexcomClient(initialHooks) {
   function onFailure(e, s) {
     const code = e && e.code
     const msg = (e && e.message) || 'Dexcom failed'
-    log(msg)
+    if (e && e.heard) {
+      quiet(msg + e.heard)
+      status(msg)
+    } else {
+      log(msg)
+    }
     if (hooks.onDisconnected) hooks.onDisconnected()
     if (code === 'code' && probeMac) {
       // The probed retired address is the old sensor after all.
@@ -2570,7 +2593,10 @@ export function createDexcomClient(initialHooks) {
     // The radio goes to the next session.
     endLinger('released')
     dropTry = Number(retry) || 0
-    if (!dropTry) scanNext = false
+    if (!dropTry) {
+      scanNext = false
+      directMisses = 0
+    }
     const s = getSensor()
     if (!isDexcomSensor(s)) {
       status('Not a Dexcom sensor')
@@ -2641,9 +2667,15 @@ export function createDexcomClient(initialHooks) {
         cycle(dropTry + 1)
         return
       }
+      const silent = !!err.setupSilent && foundWithKey
+      if (silent && !dropTry && Date.now() - dropFoundAt < SILENT_RETRY_WINDOW_MS) {
+        quiet('setup silent, retry once')
+        cycle(1)
+        return
+      }
       // A retry that found nothing, or could not connect, missed it as well.
-      if (early || (dropTry && (err.code === 'noadvert' || err.code === 'connect'))) {
-        if (!early) quiet('early drop: retry ' + dropTry + ' ' + err.message)
+      if (early || (dropTry && (silent || err.code === 'noadvert' || err.code === 'connect'))) {
+        if (!early) quiet('early drop: retry ' + dropTry + ' ' + err.message + (err.heard || ''))
         dropMissed()
         return
       }

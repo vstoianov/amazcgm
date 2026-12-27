@@ -789,7 +789,7 @@ mock.phase = -1
   t.client.connect()
   await advertiseAndSettle(t)
   const tail = traceLines.slice(from)
-  check('link down during profile: ends at once, no GATT timeout', tail.includes('dex prepare none +0s') && tail.some((l) => /^dex early drop \+\d+ms, retry 1\/5$/.test(l)) && !tail.some((l) => /GATT timeout/.test(l)))
+  check('link down during profile: ends at once, no GATT timeout', tail.includes('dex prepare none +0s') && tail.some((l) => /^dex early drop \+\d+ms, retry 1\/8$/.test(l)) && !tail.some((l) => /GATT timeout/.test(l)))
   t.ble.profileHook = null
   t.client.kick()
   await advertiseAndSettle(t)
@@ -1304,16 +1304,16 @@ mock.phase = -1
   const from = traceLines.length
   const scans = t.ble.count('startScan')
   try {
-    // The tick 61.5 s before the advert leaves it to the next tick.
-    shiftTo(advertAt - 61500)
+    // The tick 70.5 s before the advert leaves it to the next tick.
+    shiftTo(advertAt - 70500)
     Time.cb()
-    check('tick 61.5 s before the advert: no scan yet', !t.client.isBusy() && t.ble.count('startScan') === scans)
-    // The next tick, 1.5 s before the advert, starts the scan.
-    shiftTo(advertAt - 1500)
+    check('tick 70.5 s before the advert: no scan yet', !t.client.isBusy() && t.ble.count('startScan') === scans)
+    // The next tick, 10.5 s before the advert, starts the scan.
+    shiftTo(advertAt - 10500)
     Time.cb()
     await until(() => t.ble.scanning)
-    // 1500 ms rounds to 2 s, or to 1 s once a millisecond has passed since shiftTo.
-    check('tick 1.5 s before the advert starts the scan', traceLines.slice(from).some((l) => /^dex minute start, advert in [12]s$/.test(l)))
+    // 10500 ms rounds to 11 s, or to 10 s once a millisecond has passed since shiftTo.
+    check('tick 10.5 s before the advert starts the scan', traceLines.slice(from).some((l) => /^dex minute start, advert in 1[01]s$/.test(l)))
     // Found at once: the sensor was already advertising; the phase stays.
     t.sensor.set({ egv: makeEgv({ txTime: 3300, seq: 11, age: 5, glucose: 125 }) })
     t.ble.advertise(ADVERT)
@@ -1557,7 +1557,7 @@ t = await setup('1234', { code: '1234', egv: makeEgv({ txTime: 3000, seq: 10, ag
   await until(() => t.ble.scanning)
   t.ble.advertise(ADVERT)
   await until(() => t.ble.count('startScan') === 2 && t.ble.scanning)
-  check('pairing, early drop: retried by scan, nothing built', !t.ble.calls.some((c) => c.startsWith('build ')) && traceLines.slice(from).some((l) => /\(no profile\), retry 1\/5$/.test(l)))
+  check('pairing, early drop: retried by scan, nothing built', !t.ble.calls.some((c) => c.startsWith('build ')) && traceLines.slice(from).some((l) => /\(no profile\), retry 1\/8$/.test(l)))
   t.ble.advertise(ADVERT)
   await until(() => t.events.glucose.length === 1 && !t.client.isBusy())
   check('pairing, early drop: the retry pairs and reads', !mock.state.refusedN && !mock.state.keyRefusedN && !mock.state.keyDropN && !!mock.state.keyHex)
@@ -1589,7 +1589,14 @@ for (const keyHex of ['', '11'.repeat(16)]) {
   t = await setup('1234', { code: '1234' })
   const from = traceLines.length
   t.client.connect()
-  await until(() => traceLines.slice(from).includes('dex no advert') && !t.client.isBusy())
+  if (keyHex) {
+    await until(() => t.ble.scanning)
+    t.ble.advertise({ dev_addr: 'aa:bb:cc:dd:ee:01', dev_name: 'TV', rssi: -83 })
+    t.ble.advertise({ dev_addr: 'aa:bb:cc:dd:ee:02', dev_name: '', rssi: -61 })
+    t.ble.advertise({ dev_addr: 'aa:bb:cc:dd:ee:01', dev_name: 'TV', rssi: -90 })
+  }
+  await until(() => traceLines.slice(from).some((l) => l.startsWith('dex no advert')) && !t.client.isBusy())
+  check('no advert: what else was heard, in the log only', traceLines.slice(from).includes(keyHex ? 'dex no advert (heard 2, best -61)' : 'dex no advert (heard 0)') && !t.events.status.some((x) => /heard/.test(x)))
   check(keyHex ? 'one miss with a key: phase kept' : 'one miss without a key: phase dropped', mock.phase === (keyHex ? 120000 : -1))
   t.client.stop()
 }
@@ -2077,20 +2084,20 @@ mock.phase = -1
   }
   t.ble.advertise(ADVERT)
   await until(() => t.events.glucose.length === 1 && !t.client.isBusy())
-  check('early drop: retried at once', logged(from, /^dex early drop \+\d+ms \(no profile\), retry 1\/5$/) && logged(from, /retry 2\/5$/) && logged(from, /^dex early drop recovered \(retry 2\)$/))
+  check('early drop: retried at once', logged(from, /^dex early drop \+\d+ms \(no profile\), retry 1\/8$/) && logged(from, /retry 2\/8$/) && logged(from, /^dex early drop recovered \(retry 2\)$/))
   check('early drop: no profile built on a dropped link', builds() === 1)
   check('early drop: retries connect without a scan', scans() === 1 && t.ble.count('connect') === 3 && logged(from, /^dex direct connect \+\d+ms$/))
   check('early drop recovered: nothing counted, phase not dated', !mock.state.keyDropN && !mock.state.keyRefusedN && mock.phase === -1 && t.events.disconnected === 0)
   check('early drop recovered: link torn down, screen released', !t.ble.connected && t.events.awake[t.events.awake.length - 1] === false)
   t.client.stop()
 
-  // Every link drops: five retries, then the next broadcast.
+  // Every link drops: eight retries, then the next broadcast.
   from = await start()
   t.ble.earlyDrops = 99
   t.client.connect()
   await advertise()
   await until(() => logged(from, /^dex early drop: broadcast missed \(1 in a row\)$/))
-  check('early drops: five retries only', t.ble.count('connect') === 6 && builds() === 0)
+  check('early drops: eight retries only', t.ble.count('connect') === 9 && builds() === 0)
   check('early drops: next broadcast planned', !t.client.isBusy() && Math.abs(((t.client.retryDueAt() + 10000) % 300000) - PHASE) < 1500)
   check('early drops: one miss counted, not a refused setup', mock.state.keyDropN === 1 && !mock.state.keyRefusedN && !mock.state.bondStale)
   check('early drops: status', t.events.status.some((x) => /^Sensor dropped the link\nNext reading/.test(x)) && t.events.awake[t.events.awake.length - 1] === false)
@@ -2110,7 +2117,7 @@ mock.phase = -1
   }
   t.ble.advertise(ADVERT)
   await until(() => scans() === 2 && t.ble.scanning)
-  check('direct connect missed: cancelled, then a scan', logged(from, /^dex direct connect timeout 1\/2$/) && logged(from, /resetNative direct-miss/))
+  check('direct connect missed: cancelled, then a scan', logged(from, /^dex direct connect timeout 1\/1$/) && logged(from, /resetNative direct-miss/))
   t.ble.lateConnect()
   check('late connect dropped', logged(from, /^dex late connect dropped id=0$/) && t.ble.calls.includes('disconnectId 0'))
   t.ble.advertise(ADVERT)
@@ -2118,7 +2125,27 @@ mock.phase = -1
   check('direct connect missed: the scan retry reads', logged(from, /^dex early drop recovered \(retry 1\)$/))
   t.client.stop()
 
-  // Two misses in a row: only scans from then on.
+  // 26 Dec: the reconnect gave up after 2 s. An answer after 4 s counts now.
+  from = await start()
+  t.ble.earlyDrops = 1
+  t.client.connect()
+  await until(() => t.ble.scanning)
+  const connectSlow = t.ble.connect.bind(t.ble)
+  nth = 0
+  t.ble.connect = (mac, cb) => {
+    if (++nth === 2) t.ble.connectMiss = 1
+    return connectSlow(mac, cb)
+  }
+  t.ble.advertise(ADVERT)
+  await until(() => nth === 2)
+  await wait(80)
+  t.ble.connected = true
+  t.ble.lateConnect()
+  await until(() => t.events.glucose.length === 1 && !t.client.isBusy())
+  check('direct connect answered after 4 s: read without a scan', scans() === 1 && logged(from, /^dex early drop recovered \(retry 1\)$/))
+  t.client.stop()
+
+  // A miss: the rest of this broadcast scans, the next one goes direct again.
   from = await start()
   t.ble.earlyDrops = 3
   t.client.connect()
@@ -2126,8 +2153,7 @@ mock.phase = -1
   const connect2 = t.ble.connect.bind(t.ble)
   nth = 0
   t.ble.connect = (mac, cb) => {
-    nth++
-    if (nth === 2 || nth === 4) t.ble.connectMiss = 1
+    if (++nth === 2) t.ble.connectMiss = 1
     return connect2(mac, cb)
   }
   for (let i = 1; i <= 4; i++) {
@@ -2135,7 +2161,13 @@ mock.phase = -1
     t.ble.advertise(ADVERT)
   }
   await until(() => t.events.glucose.length === 1 && !t.client.isBusy())
-  check('two direct misses: scans only', logged(from, /^dex direct connect timeout 2\/2$/) && nth === 6 && logged(from, /^dex early drop recovered \(retry 3\)$/))
+  check('after a direct miss this broadcast only scans', logged(from, /^dex direct connect timeout 1\/1$/) && nth === 5 && !logged(from, /^dex direct connect \+/) && logged(from, /^dex early drop recovered \(retry 3\)$/))
+  // The sensor repeats its reading here, so wait for the login, not a new value.
+  t.ble.earlyDrops = 1
+  t.client.kick()
+  await advertise()
+  await until(() => logged(from, /^dex early drop recovered \(retry 1\)$/) && !t.client.isBusy())
+  check('the next broadcast connects directly again', scans() === 5 && logged(from, /^dex direct connect \+\d+ms$/))
   t.client.stop()
 
   // The sensor is gone at the retry: a short scan, then the next broadcast.
@@ -2151,12 +2183,12 @@ mock.phase = -1
   }
   t.ble.advertise(ADVERT)
   await until(() => logged(from, /^dex early drop: broadcast missed \(1 in a row\)$/))
-  check('early drop, empty retry scan: logged, phase kept', logged(from, /^dex early drop: retry 1 no advert$/) && mock.phase === PHASE && scans() === 2)
+  check('early drop, empty retry scan: logged, phase kept', logged(from, /^dex early drop: retry 1 no advert \(heard 0\)$/) && mock.phase === PHASE && scans() === 2)
   t.client.stop()
 
   // The user is told after 6 broadcasts in a row, without the reboot alarm.
   from = await start({ keyDropN: 5 })
-  t.ble.earlyDrops = 6
+  t.ble.earlyDrops = 9
   t.client.connect()
   await advertise()
   await until(() => mock.state.keyDropN === 6)
@@ -2191,7 +2223,8 @@ mock.phase = -1
   t.ble.profileHook = () => {}
   t.client.connect()
   await advertise()
-  await until(() => !t.client.isBusy() && logged(from, /giving up$/))
+  await until(() => !t.client.isBusy() && logged(from, /broadcast missed \(1 in a row\)$/))
+  check('no prepare: one more try in the same broadcast', logged(from, /^dex setup silent, retry once$/) && t.ble.count('connect') === 2 && builds() === 2)
   {
     const c = t.ble.calls
     const freed = c.indexOf('destroyTracked')

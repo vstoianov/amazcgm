@@ -79,7 +79,7 @@ const RELAUNCH_ID_KEY = 'libreRelaunchId'
 const RELAUNCH_ALARM_KEY = 'libreRelaunchAlarm'
 const RELAUNCH_IDS_KEY = 'libreRelaunchIds'
 const RELAUNCH_ALARMS_KEY = 'libreRelaunchAlarms'
-const RELAUNCH_LIST_MAX = 12
+const RELAUNCH_LIST_MAX = 24
 const UI_ALIVE_KEY = 'libreUiAliveAt'
 const FORCE_RESUME_KEY = 'libreForceResume'
 const LIVE_MAC_KEY = 'libreLiveMac'
@@ -1643,8 +1643,18 @@ export function loadSvcAlarm() {
  * When the page's own Dexcom relaunch alarm is due (0: none). Written by the
  * page only, read by the service so the two do not open the app twice.
  */
-export function saveDexRelaunchAt(at) {
-  writeTextFile(DEX_RELAUNCH_FILE, JSON.stringify({ at: positiveMs(at) }))
+export function saveDexRelaunchAt(at, until) {
+  writeTextFile(DEX_RELAUNCH_FILE, JSON.stringify({ at: positiveMs(at), until: positiveMs(until) || positiveMs(at) }))
+}
+
+/** When the last alarm of the page's chain is due (0: none). */
+export function loadDexRelaunchUntil() {
+  try {
+    const o = JSON.parse(readTextFile(DEX_RELAUNCH_FILE))
+    return positiveMs(o && o.until) || positiveMs(o && o.at)
+  } catch (e) {
+    return 0
+  }
 }
 
 export function loadDexRelaunchAt() {

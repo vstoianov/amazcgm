@@ -288,14 +288,14 @@ What the client does:
 
 **A stored-key link that drops at once (22 Dec, Bip Max, 17:12–17:51).** 3 of 8 broadcasts were lost the same way: `connected` → `build ok` → `link down +0s` 182–198 ms after `connected`, no prepare, no login. The other 5 read glucose, without a restart in between. The retry came 15–61 s later, after the sensor's ~6.5 s window, and scanned about 2 minutes for nothing. Two in a row were counted as a refused setup and raised a false "watch Bluetooth stuck. Reboot the watch".
 - **Likely cause, not proven:** the connection was never established. The controller reports it at once and gives up when the first packets go unanswered. The sensor should then still be advertising.
-- **Retry in the same broadcast.** A new session starts at once, with no timer (they run late with the screen off): at most 5 retries, each within 8 s of the first `found` (at 19:08 the sensor was still advertising 5 s after `found`). Logged as `early drop +190ms (no profile), retry 1/5`, then `early drop recovered (retry 1)` or `early drop: broadcast missed (n in a row)`. A retry doesn't change the advert phase, and an empty retry scan doesn't count as "Sensor not seen". After a miss the watch waits for the next broadcast.
+- **Retry in the same broadcast.** A new session starts at once, with no timer (they run late with the screen off): at most 8 retries (5 until 1.9.12), each within 8 s of the first `found` (at 19:08 the sensor was still advertising 5 s after `found`). Logged as `early drop +190ms (no profile), retry 1/8`, then `early drop recovered (retry 1)` or `early drop: broadcast missed (n in a row)`. A retry doesn't change the advert phase, and an empty retry scan doesn't count as "Sensor not seen". After a miss the watch waits for the next broadcast.
 - **Counted apart** (`keyDropN`, reset by the next prepared setup). The status is **Sensor dropped the link**; from 6 in a row **Sensor keeps dropping the link / Move closer, or restart the watch**. Never `onBleStuck`.
 - Pairings (no stored key) are retried this way too, by scan. Only a drop after the profile was built still counts as a possible stale bond (`setup refused n/3 (instant drop)`).
 - **First log (18:53–19:18):** 5 broadcasts had early drops and a retry got a link in 2 of them. Neither gave a reading: one link answered no write, the other ran into the `mstPair` popup below. The `found` line now has the signal strength (`rssi=…`), to see whether a weak signal explains the drops.
 
 **Second log (20:38–21:38, `rssi` −84 to −94).** Retries saved the 20:58 and 21:03 readings; 4 of the 6 broadcasts from 20:42 to 21:08 gave one. 7 of 12 connection attempts dropped after 182–221 ms, also at −84. Other BLE centrals report the same: "connected", then a drop after about 6 connection intervals (HCI 0x3E), fixed by connecting again ([moonleashed #46](https://github.com/eseiker/moonleashed/pull/46), [EmbeddedTestBench #234](https://github.com/dermot-murphy/EmbeddedTestBench/pull/234); below about −88 dBm: [esp-idf #8303](https://github.com/espressif/esp-idf/issues/8303)). The watch now:
 - **waits 300 ms after `connected`** before it builds the GATT profile (`LINK_SETTLE_MS`). An early drop then leaves nothing in Zepp OS.
-- **retries by address, without a scan,** with a stored key (`direct connect +Nms`, 2 s limit), so one packet from the sensor is enough instead of two. xDrip+ ("minimize scanning") and LoopKit's G7SensorKit connect to a known sensor this way. No answer: `direct connect timeout n/2`, the connect is cancelled and the same retry scans. After 2 in a row it only scans until the app restarts. A connect that comes up after its timeout is closed (`late connect dropped`).
+- **retries by address, without a scan,** with a stored key (`direct connect +Nms`, 6 s limit), so one packet from the sensor is enough instead of two. xDrip+ ("minimize scanning") and LoopKit's G7SensorKit connect to a known sensor this way. No answer: `direct connect timeout 1/1`, the connect is cancelled and the same retry scans. The rest of that broadcast only scans; the next one goes direct again. A connect that comes up after its timeout is closed (`late connect dropped`).
 
 **A leaked profile (22 Dec, 21:07:58).** `build ok`, no prepare, link lost after 8 s. From the next broadcast every setup was `build false`, with nothing found to free (`n=0`), also after an app restart; only a reboot helps. For every session, a first pairing too:
 - Right after `build ok` the pointer is looked up while the link is up (`instance p=…` or `instance none`) and kept with the known pids.
@@ -400,7 +400,7 @@ Backfill, when the sequence jumped: write `59` + start uint32 + end uint32 (seco
 
 ## Timing and retries
 
-The advert phase (time of the last advert, modulo 5 minutes) is stored. With a known phase the watch wakes 10 s before the next advert and scans for up to 75 s. Without one it scans a full 5½-minute window.
+The advert phase (time of the last advert, modulo 5 minutes) is stored. With a known phase the watch wakes 10 s before the next advert and scans for up to 90 s. Without one it scans a full 5½-minute window.
 
 | Outcome | Next attempt |
 |---|---|
@@ -484,6 +484,27 @@ A late scan also moved the phase: found at 20:11:08, at the scan's own start, it
 - **Minute-tick start:** the last minute tick at least 1 s before the advert starts the scan (`minute start, advert in Ns`), when the planned wake is for that advert or earlier (`tickStartDue`). For phase 62 s that is the hh:m1:00 tick, about 1–2 s before the advert; for any phase at most 61 s before. The 10 s-early timer stays; whichever comes first starts the session.
 - **Overdue scan:** a minute tick that finds the scan running past its window plus 15 s ends it as a miss (`scan timer late, stopping`), and the next advert is planned as usual.
 - **Phase only from a running scan:** a found less than 1 s after the scan started doesn't update the phase (the sensor was already advertising). Three misses in a row still drop the phase.
+
+### The 26 December log: the app stays closed
+
+Bip Max, 1.9.11, 17:48–19:10: 17 broadcasts, 6 read. Every link that was set up gave a reading. The 11 misses:
+
+- **6 while the app was closed.** The page closed at 18:12:24 and 18:42:19 and set one alarm (16 s, 23 s). Zepp OS never opened the app; the user did, 20 and 6 minutes later. In all logs so far about 6 of 26 such alarms were ignored. The cause is not known.
+  - The service skipped the 18:17 broadcast because the last reading was under 10 minutes old, then was closed itself.
+  - Now the page sets 12 alarms, one 15 s before each broadcast of the next hour (`dex relaunch alarms in 16s, then every 5 min (12)`). Opening the app cancels them. If some passed unused, the next start logs `relaunch alarm missed: due Ns ago, N left`.
+  - The service no longer looks at the age of the reading, and takes over when the alarms have run out.
+  - The page starts a service that is not running after 70 s of silence (`svc not running, start`). Before, it waited 10 minutes.
+- **4 on a weak link** (rssi −76, −91, −94, −88). A quick reconnect by address now waits 6 s instead of 2 s. A setup without an answer is tried once more in the same broadcast (`setup silent, retry once`).
+- **1 because the scan began too late.** At 18:58:02 the sensor was heard 4.4 s into its broadcast, and that became the phase. The 19:02:00 tick was then 61.9 s ahead, over the 61 s limit, so the scan began at 19:03:01.
+  - A broadcast heard up to 8 s late now moves the phase by 1 s at most (`heardPhase`).
+  - The minute tick starts the scan up to 70 s ahead. This replaces the 61 s of 11 December.
+
+**The first 1.9.12 log (26 December, 22:27–23:23).** 12 broadcasts, 7 read. The app was closed twice, and both times the alarm reopened it 13–14 s before the next broadcast. All 5 misses were weak or no signal: 3 scans heard nothing, and 2 broadcasts had links dropped at once (rssi −88 to −92). Two faults of ours:
+
+- **Direct reconnect was off.** Two misses in a row switched it off until the app restarted, so retries scanned (0.6–1.7 s each, direct 0.6–0.9 s). Now a miss counts only for its own broadcast, and up to 8 retries fit in the 8 s window.
+- **A healthy service was restarted.** At 22:29:01 and 23:13:01 its file read back empty while it was being written, the second time during a sensor connection. An empty file no longer counts when the service was seen in the last 5 minutes (`svcBlankRestart`).
+
+`no advert` now logs what the scan heard: `no advert (heard 6, best -61)`. With other devices heard, the sensor is out of reach; `heard 0` points to the watch's scan.
 
 Elliptic-curve points are kept in Jacobian coordinates through each scalar multiplication, and proofs are checked with one combined multiply (Shamir's trick). One multiply takes about 1 ms on a desktop, down from 12 ms.
 

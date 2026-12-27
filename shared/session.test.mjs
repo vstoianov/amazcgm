@@ -66,6 +66,17 @@ session.saveDexRelaunchAt(7654321)
 check('relaunch time stored', session.loadDexRelaunchAt() === 7654321)
 session.saveDexRelaunchAt(0)
 check('relaunch time cleared', session.loadDexRelaunchAt() === 0)
+session.saveDexRelaunchAt(1000, 9000)
+check('end of the alarm chain stored', session.loadDexRelaunchAt() === 1000 && session.loadDexRelaunchUntil() === 9000)
+session.saveDexRelaunchAt(0)
+check('chain cleared', session.loadDexRelaunchUntil() === 0)
+{
+  const ids = Array.from({ length: 12 }, (_, i) => 100 + i)
+  session.setRelaunchAlarmIds(ids)
+  check('all 12 alarm ids kept', JSON.stringify(session.getRelaunchAlarmIds()) === JSON.stringify(ids))
+  session.setRelaunchAlarmIds([])
+  check('alarm ids cleared', session.getRelaunchAlarmIds().length === 0)
+}
 
 // 19 Dec (Active Max): a second Sync of the same ONE+ retired its own
 // address, so the watch skipped the sensor it was meant to pair.
